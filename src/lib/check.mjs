@@ -20,6 +20,8 @@ import { loadPrefixes, prefixFile, classifyBridge } from './prefixes.mjs';
 import { readClaims, CLAIM_ACTIVE_HOURS, sameLaneTwice, claimsFile } from './claims.mjs';
 import { readLanes, lanesFile, closedUnrenamedVerdict } from './lanes.mjs';
 import { laneIdFor } from './naming.mjs';
+import { scopeTokens } from './briefs.mjs';
+import { isTableEntry, isWellFormedTable, MIGRATION_DIR } from './scope.mjs';
 
 const PKG_NAME = 'pandoras-router';
 const ORPHAN_OPEN_HOURS = 48;
@@ -48,6 +50,7 @@ export function checkWorkspace(root) {
   const prefixResult = checkPrefixes(root, problems, counts);
   checkClaims(root, problems, counts);
   checkLanes(root, problems, counts, prefixResult);
+  checkBriefTables(root, problems, prefixResult);
   checkShape(root, problems);
 
   return { problems, counts };
@@ -206,6 +209,36 @@ function checkLanes(root, problems, counts, prefixResult) {
         problems.push({ file, severity: 'warning', message: `${verdict.headline} (brief: _handoffs/${entry.name})` });
       }
     }
+  }
+}
+
+// ---------------------------------------------------------------------------------------------- briefs name their tables
+
+/**
+ * A brief that ships a migration names the tables it changes. The allocator and the claims channel
+ * compare `db:<schema>.<table>` entries the way they compare files; a migration whose tables are named
+ * nowhere collides with nothing, which is how two builders alter one table at once.
+ *
+ * @param {string} text  a brief's whole text
+ * @returns {string[]}  one message per problem; empty when the brief is fine
+ */
+export function briefTableProblems(text) {
+  const tokens = scopeTokens(text);
+  if (!tokens || !tokens.length) return [];
+  const out = [];
+  const tables = tokens.filter((t) => isTableEntry(t));
+  for (const t of tables.filter((x) => !isWellFormedTable(x))) out.push(`${t} is not a readable table entry — write db:<schema>.<table> (one table) or db:<schema> (every table in it)`);
+  const migrations = tokens.filter((t) => !isTableEntry(t) && MIGRATION_DIR.test(t));
+  if (migrations.length && !tables.length) out.push(`Touches: reaches a migrations folder (${migrations.join(', ')}) but names no table — add a db:<schema>.<table> entry for each table the migration changes`);
+  return out;
+}
+
+function checkBriefTables(root, problems, prefixResult) {
+  for (const entry of prefixResult?.entries ?? []) {
+    if (entry.refused || entry.state !== 'live') continue;
+    let text;
+    try { text = fs.readFileSync(path.join(root, '_handoffs', entry.name), 'utf8'); } catch { continue; }
+    for (const message of briefTableProblems(text)) problems.push({ file: `_handoffs/${entry.name}`, severity: 'error', message });
   }
 }
 

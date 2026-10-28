@@ -18,6 +18,10 @@ import { readClaims } from '../lib/claims.mjs';
 import { readLanes, reportOnBridge } from '../lib/lanes.mjs';
 import { repoDirFor, git } from '../lib/gitread.mjs';
 import { buildBoard } from '../lib/board.mjs';
+import { loadPolicy } from '../lib/policy.mjs';
+import { readChannel } from '../lib/channel-git.mjs';
+import { parseChannel, renderChannel } from '../lib/channel.mjs';
+import { SELF_BUILDER } from '../lib/alloc.mjs';
 
 // THE WORKSPACE ROOT is the directory holding `_handoffs/` and your repos. Never the package's own
 // install location — it comes from $PANDORAS_ROOT or the current directory, same as every other
@@ -122,6 +126,20 @@ function main() {
   const probes = gatherProbes(ROOT, lanes);
   const board = buildBoard({ claims: claims.rows, lanes, probes, now: Date.now() });
   console.log(render(board));
+  // CLAIMS CHANNELS: every open row in each shared channel, from every builder, so the board shows what
+  // the builders this router does not dispatch say they are about to change.
+  const own = new Set(claims.rows.filter((c) => !c.malformed && !c.stale).map((c) => c.session));
+  let repos = new Map();
+  try { repos = loadPolicy(ROOT).repos; } catch { /* no policy file: no channels to show */ }
+  for (const [repo, rp] of repos) {
+    if (!rp.channel) continue;
+    const where = `${rp.channel.remote}/${rp.channel.branch}:${rp.channel.file}`;
+    const r = readChannel(repoDirFor(ROOT, repo), rp.channel);
+    console.log('');
+    if (!r.ok) console.log(`CLAIMS CHANNEL ON ${repo.toUpperCase()} (${where}) — UNREADABLE: ${r.error}. Not empty, unknown: every ${repo} card queues until it reads.`);
+    else if (r.missing) console.log(`CLAIMS CHANNEL ON ${repo.toUpperCase()} (${where}) — no branch yet, so nobody holds a claim.`);
+    else for (const l of renderChannel(parseChannel(r.text).rows, { repo, where, ownIds: own, self: SELF_BUILDER })) console.log(l);
+  }
   process.exit(0);
 }
 

@@ -16,6 +16,9 @@
 //   pandoras-router claim take <repo> --as "<session title>" --why "<one line>"
 //   pandoras-router claim release --id <session id>
 //   pandoras-router claim list
+//   pandoras-router claim channel <repo>                    the repo's shared claims channel
+//   pandoras-router claim channel-release <repo> --id <id>  delete one row there (yours, or an expired one)
+//   pandoras-router claim channel-init <repo>               create the channel branch with no rows
 //
 // `--why` is REQUIRED and it is not ceremony. A lane's claim is explained by its brief; a direct
 // claim has no brief, so if the line does not carry its own reason then nobody arriving later can
@@ -38,6 +41,10 @@ import {
 } from '../lib/claims.mjs';
 import { withLock } from '../lib/lock.mjs';
 import { localDate } from '../lib/naming.mjs';
+import { readChannel, releaseChannelClaim, writeChannel, DEPLOY_OFF_FILES } from '../lib/channel-git.mjs';
+import { parseChannel, renderChannel } from '../lib/channel.mjs';
+import { SELF_BUILDER } from '../lib/alloc.mjs';
+import { repoDirFor } from '../lib/gitread.mjs';
 
 // THE WORKSPACE ROOT is the directory holding `_handoffs/` and your repos. It is NEVER the
 // package's own install location, so it comes from $PANDORAS_ROOT or the current directory.
@@ -214,6 +221,51 @@ function list() {
   if (stale.length) console.log(`\n${stale.length} stale claim(s) past ${CLAIM_ACTIVE_HOURS}h — flagged, never blocking.`);
 }
 
+// ------------------------------------------------------------------ the shared channel
+
+/** @param {string|undefined} repo */
+function channelOf(repo) {
+  const rp = repo ? repoPolicy(loadPolicy(ROOT), repo) : null;
+  if (!rp?.channel) die([`"${repo ?? ''}" has no claims channel: the policy's channels table names none for it.`]);
+  return { channel: rp.channel, dir: repoDirFor(ROOT, String(repo)) };
+}
+
+/** @param {string[]} args */
+function channelList(args) {
+  const repo = args.find((a) => !a.startsWith('--'));
+  const { channel, dir } = channelOf(repo);
+  const where = `${channel.remote}/${channel.branch}:${channel.file}`;
+  const r = readChannel(dir, { ...channel, fetch: !args.includes('--no-fetch') });
+  if (!r.ok) die([`channel ${repo}: UNREADABLE — ${r.error}`]);
+  if (r.missing) {
+    console.log(`channel ${repo}: ${where} does not exist yet. No builder has claimed anything.`);
+    return;
+  }
+  const own = new Set(readClaims(ROOT).rows.filter((c) => !c.malformed && !c.stale).map((c) => c.session));
+  for (const l of renderChannel(parseChannel(r.text).rows, { repo: String(repo), where, ownIds: own, self: SELF_BUILDER })) console.log(l);
+}
+
+/** @param {string[]} args */
+function channelRelease(args) {
+  const repo = args.find((a) => !a.startsWith('--'));
+  const id = arg(args, '--id');
+  if (!id) die(['claim channel-release REFUSED', '  --id is required.']);
+  const { channel, dir } = channelOf(repo);
+  const rel = releaseChannelClaim(dir, channel, { repo: String(repo), id, by: 'claim channel-release' });
+  if (!rel.ok) die([`channel ${repo}: NOT released — ${rel.error}`]);
+  if (!(rel.removed ?? []).length) console.log(`channel ${repo}: no row "${id}" — nothing removed (it was already released).`);
+  for (const r of rel.removed ?? []) console.log(`channel ${repo}: released. The row was (paste it back to undo):\n  ${r}`);
+}
+
+/** @param {string[]} args */
+function channelInit(args) {
+  const repo = args.find((a) => !a.startsWith('--'));
+  const { channel, dir } = channelOf(repo);
+  const r = writeChannel(dir, { ...channel, repo: String(repo), initFiles: DEPLOY_OFF_FILES, message: `claims channel for ${repo}: no rows`, transform: (text) => ({ text }) });
+  if (!r.ok) die([`channel ${repo}: could not create — ${r.error}`]);
+  console.log(r.created ? `channel ${repo}: created ${channel.remote}/${channel.branch}, commit ${r.commit}` : `channel ${repo}: already exists, nothing written.`);
+}
+
 // ------------------------------------------------------------------ front door
 
 const [verb, ...rest] = process.argv.slice(2);
@@ -221,8 +273,11 @@ try {
   if (verb === 'take') take(rest);
   else if (verb === 'release') release(rest);
   else if (verb === 'list') list();
+  else if (verb === 'channel') channelList(rest);
+  else if (verb === 'channel-release') channelRelease(rest);
+  else if (verb === 'channel-init') channelInit(rest);
   else {
-    console.error('usage: pandoras-router claim <take|release|list> [args]');
+    console.error('usage: pandoras-router claim <take|release|list|channel|channel-release|channel-init> [args]');
     console.error('  take <repo> --as "<chat title>" --why "<one line>"');
     console.error('  release --id <session id>');
     console.error('  list');

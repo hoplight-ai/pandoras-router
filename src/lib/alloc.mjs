@@ -11,7 +11,8 @@
 // fine" — it means the lane serializes. Over-reporting overlap costs a wait; under-reporting it
 // costs somebody's work.
 
-import { WHOLE_REPO, normalizeScope, scopesIntersect, applyExclusive } from './scope.mjs';
+import { WHOLE_REPO, normalizeScope, normalizePath, scopesIntersect, applyExclusive } from './scope.mjs';
+import { channelConflicts } from './channel.mjs';
 import { activeWriters } from './claims.mjs';
 import { ROOT_LABEL, notBeforeVerdict, modelIdFor, compareBriefOrder, orderRuleOf, refiresAfterClose, isExternalLane, EXTERNAL_LABEL } from './briefs.mjs';
 import { ROOT_KEY } from './root.mjs';
@@ -36,8 +37,13 @@ import { laneIdFor, slugFor, branchFor, worktreeFor, sessionIdFor, reportFor, to
  * @param {string|null} [o.as]    this dispatch's name, for OWNED-ELSEWHERE
  * @param {string|null} [o.seat]  this dispatch's bare seat name, matched to POLICY.md's dispatch column
  * @param {string} o.date         YYYY-MM-DD
+ * @param {Map<string, any>} [o.channels]  repo -> what its claims channel held when the caller read
+ *                                it: `{rows, missing, error, where}` (lib/channel.mjs). Only repos whose
+ *                                policy row names a channel are looked up.
+ * @param {string} [o.self]       this router's own builder word in a channel; its rows mirror the
+ *                                claims ledger and are never counted twice.
  */
-export function allocate({ briefs, policy, claims, repoState = new Map(), existingReports = new Set(), openLanes = [], closedLanes = openLanes, orphanedLanes = new Set(), limit = 8, as = null, seat = null, date }) {
+export function allocate({ briefs, policy, claims, repoState = new Map(), existingReports = new Set(), openLanes = [], closedLanes = openLanes, orphanedLanes = new Set(), limit = 8, as = null, seat = null, date, channels = new Map(), self = SELF_BUILDER }) {
   // session id -> declared scope, for claims we can actually reason about.
   //
   // AN ORPHANED LANE IS EXCLUDED HERE, which is how "does not hold its scope" is implemented. The
@@ -133,7 +139,9 @@ export function allocate({ briefs, policy, claims, repoState = new Map(), existi
     // The card still prints the declared scope; the widening is named on the card so the "fires
     // after" line explains itself.
     const exclusiveSet = normalizeScope(rp.exclusive ?? [], repo);
-    const guarded = applyExclusive(declaredScope, exclusiveSet);
+    // Exclusive paths that share one hazard carry one group token. See applyExclusive in lib/scope.mjs.
+    const groups = groupsFor(rp, repo);
+    const guarded = applyExclusive(declaredScope, exclusiveSet, groups);
     const effScope = guarded.scope;
 
     // A claim whose lane is ORPHANED is a dead hand: the lane wrote its report and stopped, or its
@@ -196,7 +204,7 @@ export function allocate({ briefs, policy, claims, repoState = new Map(), existi
     //    this lane's is — exclusivity binds in both directions.
     if (!firesAfter) {
       for (const h of held) {
-        const hs = applyExclusive(scopeOfSession.get(h.session) ?? [WHOLE_REPO], exclusiveSet).scope;
+        const hs = applyExclusive(scopeOfSession.get(h.session) ?? [WHOLE_REPO], exclusiveSet, groups).scope;
         const x = scopesIntersect(effScope, hs);
         if (x.intersects) {
           blockedBy = { chat: h.chat, session: h.session ?? null, ageH: h.ageH ?? 0 };
@@ -204,6 +212,32 @@ export function allocate({ briefs, policy, claims, repoState = new Map(), existi
             ? `active claim "${h.chat}" — scopes overlap at ${x.pairs.slice(0, 3).map(([p, q]) => (p === q ? p : `${p} ~ ${q}`)).join(', ')}`
             : `active claim "${h.chat}" [${h.session || 'no session field'}] — it has no OPEN record in LANES.md, so its file scope is unknown and reads as the whole repo`;
           break;
+        }
+      }
+    }
+
+    // 2b. THE CLAIMS CHANNEL. A repo another builder edits keeps a claims file on a branch of its
+    //     remote (lib/channel.mjs). An open row of that builder whose paths or tables meet this scope
+    //     queues the card, and the card names the row. A channel that could not be read queues EVERY
+    //     card for the repo: the other builder's claims are unknown, and unknown never reads as
+    //     "probably fine". A branch nobody has written yet is a channel with no rows.
+    let channelBlock = null;
+    if (!firesAfter && !declaredNone && rp.channel) {
+      const ch = channels.get(repo);
+      if (!ch || ch.error) {
+        firesAfter = `the claims channel for ${repo} (${rp.channel.branch}:${rp.channel.file}) could not be read${ch?.error ? ` — ${ch.error}` : ''}. The other builder's claims are unknown, so this waits`;
+        blockedBy = { chat: 'claims channel unreadable', session: null, ageH: 0, external: true };
+        channelBlock = { unreadable: true, error: ch?.error ?? 'not read' };
+      } else if (!ch.missing) {
+        const hit = channelConflicts(ch.rows ?? [], { scope: declaredScope, repo, exclusive: exclusiveSet, groups, ignoreBuilders: [self] })[0];
+        if (hit) {
+          const at = hit.pairs.slice(0, 3).map(([p, q]) => (p === q ? p : `${p} ~ ${q}`)).join(', ');
+          const age = hit.row.ageH == null ? 'opened at an unreadable time' : `opened ${hit.row.ageH.toFixed(1)}h ago`;
+          firesAfter = hit.row.malformed
+            ? `an UNREADABLE row in the ${repo} claims channel (line ${hit.row.lineNo}: ${hit.row.problem}) — it holds the whole repo until somebody fixes it`
+            : `${hit.row.builder} claim "${hit.row.id}"${hit.row.what && hit.row.what !== '-' ? ` (${hit.row.what})` : ''}, ${age} — scopes overlap at ${at}`;
+          blockedBy = { chat: `${hit.row.builder ?? 'unknown builder'} claim ${hit.row.id ?? `line ${hit.row.lineNo}`}`, session: hit.row.id ?? null, ageH: hit.row.ageH ?? 0, external: true, builder: hit.row.builder };
+          channelBlock = { id: hit.row.id, builder: hit.row.builder, what: hit.row.what, ageH: hit.row.ageH, pairs: hit.pairs, malformed: hit.row.malformed };
         }
       }
     }
@@ -271,6 +305,10 @@ export function allocate({ briefs, policy, claims, repoState = new Map(), existi
       scopeDeclared,
       firesAfter,
       blockedBy,
+      // The other builder's claim this card waits on, as data. Null when none does.
+      channelBlock,
+      // Where this lane publishes its own claim when it opens: the repo's channel, or null.
+      channel: rp.channel ?? null,
       // The close-ledger cross-check, carried whether or not it blocked. An exempted brief still
       // prints "it closed on the 25th and fires anyway", which is the line a dispatcher needs in
       // order to trust the exemption rather than wonder whether the check ran.
@@ -305,6 +343,24 @@ export function undeclaredCause(scopeDeclared, lane, blocker) {
   if (blocker && blocker.scopeDeclared === false) who.push(`lane ${blocker.lane}`);
   if (!who.length) return '';
   return `; ${who.join(' and ')} declares no scope, so it holds the whole repo`;
+}
+
+/** This router's own word in a claims channel. Its rows mirror the claims ledger. */
+export const SELF_BUILDER = 'router';
+
+/**
+ * A repo's exclusive groups, keyed by normalized path. Empty when the policy names none.
+ * @param {any} rp
+ * @param {string} repo
+ */
+export function groupsFor(rp, repo) {
+  /** @type {Map<string,string>} */
+  const out = new Map();
+  for (const [p, g] of rp?.exclusiveGroups ?? []) {
+    const n = normalizePath(p, repo);
+    if (n) out.set(n, g);
+  }
+  return out;
 }
 
 function tierOf(policy, brief) {

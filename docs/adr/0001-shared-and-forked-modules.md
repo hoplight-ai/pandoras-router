@@ -22,11 +22,13 @@ the record.
 
 ### 1. Shared logic — the same statements on both sides, and a difference is drift
 
-`atomic.mjs`, `prefixes.mjs`, `verdict.mjs`, `side-files-gate.mjs`.
+`atomic.mjs`, `prefixes.mjs`, `verdict.mjs`, `side-files-gate.mjs`, `channel.mjs`, `channel-git.mjs`.
 
-Leaf modules with no knowledge of any particular workspace in them. A change to one of these is
+Leaf modules with no knowledge of any particular workspace in them. The two channel modules (the
+claims file a second builder shares, 2026-10-27) were written on the private side and ported the same
+day with identical statements; they joined this group then. A change to one of these is
 expected to land on both sides, and a difference is drift to be explained or repaired.
-`npm run shared:check` compares exactly these four and names any that differ.
+`npm run shared:check` compares exactly these six and names any that differ.
 
 **It compares statements, not prose.** The public copies are deliberately reworded — private product
 names, incident narratives and one machine's layout are stripped, and a `// @ts-check` line is added

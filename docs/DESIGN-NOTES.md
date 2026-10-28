@@ -104,3 +104,35 @@ by holding the repository alone.
 **Cost.** Throughput. One undeclared lane in a busy repository turns a writer cap of three into a
 queue of one until it closes. The allocator prints the reason on the card so the fix is visible:
 add a `Touches:` line.
+
+## d. A second builder shares a claims file on a branch, and tables are scope
+
+**Decision.** A repo that is also edited by a builder this router does not dispatch (another agent
+product, a hosted coding service, a person in another tool) names a claims channel in `POLICY.md`'s
+`channels` table: a remote, a branch that is never the default branch, and a file. Both builders read
+that file before they edit, add a row naming the paths and tables they will change, and delete the row
+after their last push (`src/lib/channel.mjs`, `src/lib/channel-git.mjs`). The allocator fetches the
+channel on every run and queues a card whose scope meets an open row of the other builder, naming the
+row; `open` publishes the lane's own row before the checkout exists, and `close` deletes it. A scope
+entry may name a table, `db:<schema>.<table>` or `db:<schema>`; tables compare with tables, never with
+file paths, and an undeclared scope still meets everything. `check` reports a live brief whose
+`Touches:` reaches a migrations folder and names no table. Exclusive paths may share a `group`, so two
+folders that draw on one migration number sequence serialize as one.
+
+**Alternatives.** A database table both builders write. A lock service. Reading the other builder's
+commits after the fact. Teaching the other builder this router's own `CLAIMS.md`.
+
+**Why this.** Both builders can already reach the remote, so the channel needs no new service, key or
+schema, which is note (a) again. The lock is the remote's own compare-and-swap: the router builds its
+commit on the tip it read, so a push that lost a race is rejected as non-fast-forward and re-checked;
+a builder writing through a hosting API sends the blob hash it read and gets a conflict instead.
+Nothing is forced, so a row that won a race is never erased. The default branch is refused because a
+push there usually deploys, and the first write carries a file that turns off a per-branch preview
+build. Reading commits afterwards tells you about a collision, not before it. A local ledger the other
+builder cannot read is the problem this solves.
+
+**Cost.** One `git fetch` per allocator run per channel, the one network read the allocator makes, and
+a channel that cannot be read queues that repo's cards rather than reading as empty. The other builder
+has to follow the protocol: a row it never writes protects nothing, and the board can only show what
+was written. Rows expire after twelve hours so a builder that dies holding one does not hold the repo
+forever, which means a builder working longer than that must write a fresh row.

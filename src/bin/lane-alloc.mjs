@@ -28,6 +28,8 @@ import { parseBrief } from '../lib/briefs.mjs';
 import { repoDirs, dirtyCount, git, repoDirFor } from '../lib/gitread.mjs';
 import { readLanes, orphanVerdict, reportedUnlandedVerdict } from '../lib/lanes.mjs';
 import { allocate } from '../lib/alloc.mjs';
+import { readChannels } from '../lib/channel-git.mjs';
+import { CHANNEL_EXPIRE_HOURS } from '../lib/channel.mjs';
 import { withLock, lockDir } from '../lib/lock.mjs';
 import { todayLocal, reportNameForStatus } from '../lib/naming.mjs';
 
@@ -74,8 +76,12 @@ function arg(args, name, dflt) {
   return i >= 0 && args[i + 1] ? args[i + 1] : dflt;
 }
 
-export function gather({ root = ROOT, as = null, seat = null, limit = 8, date = todayLocal(), lockRead = true } = {}) {
+export function gather({ root = ROOT, as = null, seat = null, limit = 8, date = todayLocal(), lockRead = true, fetchChannels = true } = {}) {
   const policy = loadPolicy(root);
+  // CLAIMS CHANNELS: the one network read the allocator makes, a `git fetch` of each channel branch a
+  // policy row names (src/lib/channel.mjs). A fetch that fails is an UNREADABLE channel and queues that
+  // repo's cards; it never reads as empty. `--no-fetch` reads what the last fetch left behind.
+  const channels = readChannels(root, policy, { fetch: fetchChannels, dirFor: (r) => repoDirFor(root, r) });
   const vocab = loadPrefixes(root);
   const bridge = classifyBridge(root, vocab);
 
@@ -99,7 +105,7 @@ export function gather({ root = ROOT, as = null, seat = null, limit = 8, date = 
   // The claims, the ledger, the orphan probes and the allocation itself. Split out as decide() so
   // lane-open can run exactly this half again INSIDE its lock, against the same briefs and policy,
   // and compare the card it gets with the one it was shown. See decide() below.
-  const decided = decide({ root, policy, briefs, repoState, existingReports, limit, as, seat, date }, { lockRead });
+  const decided = decide({ root, policy, briefs, repoState, existingReports, limit, as, seat, date, channels }, { lockRead });
   const { claims, openLanes, orphans, reportedUnlanded, cards, skipped, truncated } = decided;
 
   // ONLY `scope` PARTIALS ARE FIREABLE REMAINDERS (Gov DELTA1, 2026-09-06, step 4's other half).
@@ -133,7 +139,7 @@ export function gather({ root = ROOT, as = null, seat = null, limit = 8, date = 
   // passed IN and dropped on the way out, which is why the line first rendered the placeholder
   // even when --seat was given. `root`, `limit`, `date` and `existingReports` are carried out for the
   // same additive reason: decide(r) needs them to re-run the allocation against the same inputs.
-  return { root, limit, date, existingReports, policy, vocab, bridge, claims, refused, briefs, documents, remainders, hiddenClerical, cards, skipped, truncated, repoState, openLanes, orphans, reportedUnlanded, as, seat };
+  return { root, limit, date, existingReports, channels, policy, vocab, bridge, claims, refused, briefs, documents, remainders, hiddenClerical, cards, skipped, truncated, repoState, openLanes, orphans, reportedUnlanded, as, seat };
 }
 
 /**
@@ -159,7 +165,7 @@ export function gather({ root = ROOT, as = null, seat = null, limit = 8, date = 
  * write) instead of letting the lock serialize the reads and hide a missing compare-and-set.
  */
 export function decide(r, { lockRead = true } = {}) {
-  const { root = ROOT, policy, briefs, repoState, existingReports, limit = 8, as = null, seat = null, date = todayLocal() } = r;
+  const { root = ROOT, policy, briefs, repoState, existingReports, limit = 8, as = null, seat = null, date = todayLocal(), channels = new Map() } = r;
   const read = () => ({ claims: readClaims(root), openLanes: readLanes(root) });
   const { claims, openLanes } = lockRead && fs.existsSync(lockDir(root)) ? withLock(root, read) : read();
 
@@ -196,7 +202,7 @@ export function decide(r, { lockRead = true } = {}) {
   const orphanedLanes = new Set(orphans.keys());
 
   const { cards, skipped, truncated } = allocate({
-    briefs, policy, claims: claims.rows, repoState, existingReports, openLanes, orphanedLanes, limit, as, seat, date,
+    briefs, policy, claims: claims.rows, repoState, existingReports, openLanes, orphanedLanes, limit, as, seat, date, channels,
   });
   return { ...r, claims, openLanes, orphans, reportedUnlanded, cards, skipped, truncated };
 }
@@ -372,6 +378,10 @@ function card(c) {
       ? `  │  closed    lane ${c.closedBefore.lane} closed ${String(c.closedBefore.closed).slice(0, 10)} (${c.closedBefore.status}) — FIRES ANYWAY: this brief declares \`Standing: refire-until-passed\`. Report: ${c.closedBefore.report}`
       : `  │  closed    ${c.closedBefore.headline}`);
   }
+  // THE OTHER BUILDER'S CLAIM: whose it is and how old, so a waiting card says where to look.
+  if (c.channelBlock?.unreadable) L.push(`  │  channel   UNREADABLE: ${c.channelBlock.error}. Fix the fetch, or run with --no-fetch to use the last copy`);
+  else if (c.channelBlock) L.push(`  │  channel   waits on ${c.channelBlock.builder} claim ${c.channelBlock.id ?? '(unreadable row)'}; it releases when that builder deletes its row, or expires ${CHANNEL_EXPIRE_HOURS}h after it opened`);
+  else if (c.channel) L.push(`  │  channel   lane-open publishes this lane's claim to ${c.channel.remote}/${c.channel.branch}:${c.channel.file} before the checkout exists, and the close removes it`);
   if (c.dirtyMain) L.push(`  │  note      main checkout has ${c.dirtyMain} dirty file(s) — the lane works in its own worktree, so this is a caution, not a block`);
   if (c.runsBeside) L.push(`  │  author    runs beside: ${c.runsBeside.slice(0, 110)}`);
   for (const t of c.traps) L.push(`  │  TRAP      ${t}`);
@@ -396,13 +406,13 @@ function verifyLine(c) {
 
 function main() {
   const args = process.argv.slice(2);
-  const known = ['--limit', '--as', '--seat', '--strict', '--json'];
+  const known = ['--limit', '--as', '--seat', '--strict', '--json', '--no-fetch'];
   const bad = args.filter((a) => a.startsWith('--') && !known.includes(a));
   if (bad.length) {
     console.error(`usage: pandoras-router alloc [--limit N] [--as NAME] [--seat SEAT] [--strict] [--json]  (unknown: ${bad.join(', ')})`);
     process.exit(2);
   }
-  const r = gather({ as: arg(args, '--as', null), seat: arg(args, '--seat', null), limit: Number(arg(args, '--limit', 8)) });
+  const r = gather({ as: arg(args, '--as', null), seat: arg(args, '--seat', null), limit: Number(arg(args, '--limit', 8)), fetchChannels: !args.includes('--no-fetch') });
   if (args.includes('--json')) console.log(JSON.stringify({ cards: r.cards, skipped: r.skipped.map((s) => ({ ...s, brief: s.brief.file })), refused: r.refused }, null, 2));
   else console.log(render(r));
   const fail = r.refused.length + r.skipped.filter((s) => s.why === 'PARSE-FAIL' || s.why === 'NO-POLICY').length;

@@ -239,6 +239,14 @@ prose read by people. Copy them from `examples/` and edit:
 | `CLAIMS.md` | the visible lock, one line per active lane. Ships empty |
 | `LANES.md` | the append-only ledger of every lane opened, landed and closed. Ships empty |
 
+Two optional tables in `POLICY.md` cover a repo shared with a builder this router does not dispatch
+(design note d). `exclusive` takes an optional `group` column, so exclusive paths that share one hazard,
+such as two folders drawing on one migration number sequence, serialize as one. `channels` names a
+claims file on a branch of the repo's own remote (`| repo | remote | branch | file |`, never the default
+branch): the allocator reads it before carding, `open` publishes the lane's row there and `close`
+removes it. `pandoras-router claim channel <repo>` prints it. A `Touches:` entry may also name a table,
+`db:<schema>.<table>` or `db:<schema>`, and `check` reports a brief whose migration names none.
+
 A repo with no row in `POLICY.md` routes nothing, and the allocator says so by name. Guessing a
 deploy style or a verification method is how a change ships that nobody proved, so it doesn't guess.
 

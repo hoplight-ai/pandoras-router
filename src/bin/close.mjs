@@ -45,6 +45,7 @@ import { loadPolicy, repoPolicy } from '../lib/policy.mjs';
 import { loadPrefixes, classify } from '../lib/prefixes.mjs';
 import { readLanes, recordClose, laneKey, reportedUnlandedVerdict, reportOnBridge } from '../lib/lanes.mjs';
 import { releaseClaim, claimsFile } from '../lib/claims.mjs';
+import { releaseChannelClaim } from '../lib/channel-git.mjs';
 import { withLock } from '../lib/lock.mjs';
 import { git, repoDirFor, isRepo } from '../lib/gitread.mjs';
 import { probeLiveness, probeShaEcho, probeHeaderEcho, scriptProofVerdict, LIVE_SKIPPED } from '../lib/liveness.mjs';
@@ -485,6 +486,15 @@ async function main() {
     const released = rec.session && rec.session !== '?' && fs.existsSync(claimsFile(ROOT)) ? releaseClaim(ROOT, rec.session) : [];
     return { released };
   });
+  // THE SHARED CLAIMS CHANNEL. A lane on a repo whose policy names a channel published its claim there
+  // at open; the close deletes that row so the other builder sees the files free again. A failed
+  // release never fails the close: the row stays visible on the board and expires on its own.
+  const channel = repoPolicy(loadPolicy(ROOT), rec.repo)?.channel ?? null;
+  if (channel && rec.session && rec.session !== '?') {
+    const rel = releaseChannelClaim(repoDirFor(ROOT, rec.repo), channel, { repo: rec.repo, id: rec.session, by: 'close' });
+    if (!rel.ok) console.log(`  channel        claim NOT released (${rel.error}); it expires on its own. Release now: pandoras-router claim channel-release ${rec.repo} --id ${rec.session}`);
+    else for (const l of rel.removed ?? []) console.log(`  channel        released ${l}`);
+  }
   if (written.refused) {
     console.error(`  ${written.refused}`);
     process.exit(1);

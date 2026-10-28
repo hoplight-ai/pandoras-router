@@ -65,6 +65,9 @@ export function normalizePath(raw, repo, { caseInsensitive = CASE_INSENSITIVE_DI
   let t = String(raw ?? '').trim();
   if (!t) return null;
   t = t.replace(/^`|`$/g, '').trim();
+  // A DATABASE TABLE is scope too. See normalizeTable below; it never passes through the path rules,
+  // because `db:app.*` read as a path widens to the whole repo.
+  if (TABLE_ENTRY.test(t)) return normalizeTable(t);
   // Repeated slashes collapse FIRST. The property suite (PROP1, 2026-09-14) reached
   // `~/work//web/app`: collapsed after the prefix and repo strips, the doubled slash defeated both
   // and the path read as `web/app`, a folder that does not exist, disjoint from a lane declaring
@@ -110,8 +113,112 @@ export function normalizeScope(list, repo, opts = {}) {
   return out;
 }
 
+// ── DATABASE TABLES ───────────────────────────────────────────────────────────────────────────
+//
+// WHY. A schema change is a write as real as a file edit, and two agents altering one table lose work
+// the same way two lanes editing one file do. A migration that creates a table names that table
+// nowhere in a file-path scope, so a second agent cannot be queued off it. So a scope entry may name
+// a table:
+//
+//   db:<schema>.<table>   one table                       `db:app.users`
+//   db:<schema>           every table in that schema      `db:app`  (also `db:app.*`)
+//   db:*                  every table in the database     (also `db:`)
+//   db:*.<table>          that table name in any schema
+//
+// Unquoted Postgres identifiers fold to lower case, so these do too. A token that does not parse as
+// one of the four shapes WIDENS to `db:*`: it cannot be proved disjoint from any table, and widening
+// is the safe direction. A table never intersects a file path. The whole-repo scope `.` intersects
+// every table, because an undeclared lane may write a migration.
+//
+// Tables are compared within one repo's lanes, the same as paths: the router has no record of which
+// database a repo writes, so two repos sharing one database are not compared to each other here.
+export const TABLE_PREFIX = 'db:';
+const TABLE_ENTRY = /^db:/i;
+const IDENT = /^[a-z_][a-z0-9_$]*$/;
+
+/**
+ * True for a scope entry that names a database table rather than a file.
+ * @param {unknown} s
+ */
+export function isTableEntry(s) {
+  return TABLE_ENTRY.test(String(s ?? '').trim().replace(/^`|`$/g, ''));
+}
+
+/**
+ * True for a table entry that is one of the four documented shapes, as written.
+ * @param {unknown} raw
+ */
+export function isWellFormedTable(raw) {
+  const t = String(raw ?? '').trim().replace(/^`|`$/g, '').toLowerCase();
+  if (!TABLE_ENTRY.test(t)) return false;
+  const rest = t.slice(3);
+  if (rest === '' || rest === '*') return true;
+  const parts = rest.split('.');
+  if (parts.length > 2) return false;
+  const [schema, table] = parts;
+  if (!(schema === '*' || IDENT.test(schema))) return false;
+  if (table === undefined) return schema !== '*';
+  return table === '*' ? schema !== '*' : IDENT.test(table);
+}
+
+/**
+ * `db:App.Users` -> `db:app.users`; `db:app.*` -> `db:app`; `db:` -> `db:*`.
+ * @param {unknown} raw
+ */
+export function normalizeTable(raw) {
+  const t = String(raw ?? '').trim().replace(/^`|`$/g, '').toLowerCase();
+  if (!isWellFormedTable(t)) return `${TABLE_PREFIX}*`;
+  const rest = t.slice(3);
+  if (rest === '' || rest === '*') return `${TABLE_PREFIX}*`;
+  const [schema, table] = rest.split('.');
+  if (table === undefined || table === '*') return `${TABLE_PREFIX}${schema}`;
+  return `${TABLE_PREFIX}${schema}.${table}`;
+}
+
+/** @param {string} t */
+function tableParts(t) {
+  const rest = t.slice(3);
+  if (rest === '*') return { schema: '*', table: null };
+  const [schema, table = null] = rest.split('.');
+  return { schema, table };
+}
+
+/**
+ * @param {string} a
+ * @param {string} b
+ */
+function tablesOverlap(a, b) {
+  const x = tableParts(a);
+  const y = tableParts(b);
+  const schemaOk = x.schema === '*' || y.schema === '*' || x.schema === y.schema;
+  const tableOk = x.table === null || y.table === null || x.table === y.table;
+  return schemaOk && tableOk;
+}
+
+// AN EXCLUSIVE GROUP is a lock several exclusive paths share: two folders that draw on one migration
+// number sequence, say. Path containment alone calls a lane in each disjoint while both mint the same
+// number. A policy row may name a group; every path inside any member of it carries the group's token,
+// and the tokens intersect. Tokens never contain or sit inside a file path.
+export const GROUP_PREFIX = 'exclusive:';
+/** @param {string} s */
+const isGroupToken = (s) => String(s).startsWith(GROUP_PREFIX);
+
+/**
+ * @param {string} dir
+ * @param {string} file
+ * @param {boolean} [ci]
+ */
 function contains(dir, file, ci = CASE_INSENSITIVE_DISK) {
   if (dir === WHOLE_REPO) return true;
+  const dt = isTableEntry(dir) || isGroupToken(dir);
+  const ft = isTableEntry(file) || isGroupToken(file);
+  if (dt || ft) {
+    if (isTableEntry(dir) && isTableEntry(file)) {
+      const d = tableParts(dir), f = tableParts(file);
+      return (d.schema === '*' || d.schema === f.schema) && (d.table === null || d.table === f.table);
+    }
+    return dir === file;
+  }
   const d = fold(dir, ci), f = fold(file, ci);
   if (d === f) return true;
   return f.startsWith(`${d}/`);
@@ -123,8 +230,16 @@ function contains(dir, file, ci = CASE_INSENSITIVE_DISK) {
  * @param {{caseInsensitive?:boolean}} [opts]  defaults to the running disk's behaviour
  */
 export function pathsIntersect(a, b, { caseInsensitive = CASE_INSENSITIVE_DISK } = {}) {
+  if (isTableEntry(a) && isTableEntry(b)) return tablesOverlap(a, b);
   return contains(a, b, caseInsensitive) || contains(b, a, caseInsensitive);
 }
+
+/**
+ * Where a migration lives, by the conventional folder names. A brief whose `Touches:` reaches one of
+ * these ships a schema change and must name its tables (`check`'s db-scope gate). Matched on whole
+ * path segments anywhere in the entry, so `web/db/migrations/...` matches too.
+ */
+export const MIGRATION_DIR = /(^|\/)(supabase\/migrations|db\/migrations|db\/migrate|prisma\/migrations|alembic\/versions|drizzle|migrations)(\/|$)/i;
 
 /**
  * @param {{caseInsensitive?:boolean}} [opts]  defaults to the running disk's behaviour
@@ -176,14 +291,31 @@ export function scopesIntersect(scopeA, scopeB, opts = {}) {
  *
  * @param {string[]} scope           normalized scope
  * @param {string[]} [exclusive]     normalized exclusive paths from the repo's policy row, if any
+ * @param {Map<string,string>|null} [groups]  normalized exclusive path -> group name, if any
  * @returns {{scope:string[], widened:boolean, hits:Array<[string,string]>}}
  */
-export function applyExclusive(scope, exclusive) {
+export function applyExclusive(scope, exclusive, groups = null) {
   const all = withBuiltinExclusive(exclusive);
   /** @type {Array<[string,string]>} */
   const hits = [];
   for (const p of scope) for (const e of all) if (contains(e, p)) hits.push([p, e]);
-  if (!hits.length) return { scope, widened: false, hits: [] };
+  // GROUP TOKENS. `groups` maps an exclusive path to a group name. A declared path inside a member, or
+  // WIDER than one (it covers the member and more), carries `exclusive:<group>`, so two lanes in two
+  // member folders collide on the token. `.` needs no token: it meets everything.
+  /** @type {string[]} */
+  const tokens = [];
+  if (groups && groups.size) {
+    for (const p of scope) {
+      if (p === WHOLE_REPO || isTableEntry(p) || isGroupToken(p)) continue;
+      for (const [e, g] of groups) {
+        if (contains(e, p) || contains(p, e)) {
+          const tok = `${GROUP_PREFIX}${g}`;
+          if (!tokens.includes(tok)) tokens.push(tok);
+        }
+      }
+    }
+  }
+  if (!hits.length && !tokens.length) return { scope, widened: false, hits: [] };
   const out = [];
   for (const p of scope) {
     // `contains(e, p)` is true only when the exclusive path CONTAINS the declared one, so this
@@ -193,6 +325,7 @@ export function applyExclusive(scope, exclusive) {
     const keep = owners[0] ?? p;
     if (!out.includes(keep)) out.push(keep);
   }
+  for (const t of tokens) if (!out.includes(t)) out.push(t);
   return { scope: out, widened: true, hits };
 }
 

@@ -106,6 +106,10 @@ export function loadPolicy(root) {
       traps: [],
       owner: null,
       exclusive: [],
+      /** @type {Map<string,string>} */
+      exclusiveGroups: new Map(),
+      /** @type {{remote:string, branch:string, file:string}|null} */
+      channel: null,
       surfaces: [],
       liveness: null,
       env: null,
@@ -161,6 +165,27 @@ export function loadPolicy(root) {
       if (!rec) throw new Error(`policy: exclusive table names "${e.repo}", which is not in the repos table`);
       if (!e.path) throw new Error(`policy: exclusive table has a row for "${e.repo}" with no path`);
       rec.exclusive.push(e.path);
+      // OPTIONAL `group` column: exclusive paths that share one hazard, such as two folders drawing on
+      // one migration number sequence. A missing column, a blank or `-` means no group.
+      const g = String(e.group ?? '').trim();
+      if (g && g !== '-') {
+        if (!/^[a-z0-9_-]+$/i.test(g)) throw new Error(`policy: exclusive row "${e.repo} ${e.path}" has group "${g}"; a group is one word`);
+        rec.exclusiveGroups.set(e.path, g.toLowerCase());
+      }
+    }
+  }
+
+  // CHANNELS (optional). A repo that another builder edits too, from somewhere this router cannot see,
+  // keeps a claims file on a branch of its own remote that both read and write before they edit. See
+  // src/lib/channel.mjs. Never the default branch: a claim written there could deploy the repo.
+  if (/<!--\s*table:\s*channels\s*-->/i.test(text)) {
+    for (const c of readTable(text, 'channels')) {
+      const rec = repos.get(c.repo);
+      if (!rec) throw new Error(`policy: channels table names "${c.repo}", which is not in the repos table`);
+      if (rec.channel) throw new Error(`policy: repo "${c.repo}" appears twice in the channels table`);
+      if (!c.branch || !c.file) throw new Error(`policy: channels row for "${c.repo}" needs a branch and a file`);
+      if (c.branch === 'main' || c.branch === 'master') throw new Error(`policy: channels row for "${c.repo}" names ${c.branch}; a claim written there would deploy the repo every time`);
+      rec.channel = { remote: c.remote && c.remote !== '-' ? c.remote : 'origin', branch: c.branch, file: c.file };
     }
   }
 

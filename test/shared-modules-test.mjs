@@ -44,7 +44,7 @@ const OURS = path.join(HERE, '..', 'src', 'lib');
 
 /** Group 1 of docs/adr/0001-shared-and-forked-modules.md. Every other module is out of scope here,
  *  and adding one to this list without moving it in that record is how the record starts lying. */
-export const SHARED_VERBATIM = ['atomic.mjs', 'prefixes.mjs', 'verdict.mjs', 'side-files-gate.mjs'];
+export const SHARED_VERBATIM = ['atomic.mjs', 'prefixes.mjs', 'verdict.mjs', 'side-files-gate.mjs', 'channel.mjs', 'channel-git.mjs'];
 
 /** Statements only: whole-line comments and blank lines removed, every line trimmed. */
 export function statementsOf(source) {

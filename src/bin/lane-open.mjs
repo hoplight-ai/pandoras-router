@@ -45,6 +45,9 @@ import { laneKey } from '../lib/lanes.mjs';
 import { withLock } from '../lib/lock.mjs';
 import { repoPolicy } from '../lib/policy.mjs';
 import { resolveNpm } from '../lib/build.mjs';
+import { publishClaim, releaseChannelClaim, DEPLOY_OFF_FILES } from '../lib/channel-git.mjs';
+import { SELF_BUILDER, groupsFor } from '../lib/alloc.mjs';
+import { normalizeScope, isTableEntry } from '../lib/scope.mjs';
 
 /**
  * How `--install` runs `npm ci`: through the same no-shell resolver the build gate uses, so it works
@@ -306,6 +309,12 @@ function main() {
       ? `"${brief}" was not carded: ${near.why} — ${near.detail}`
       : `no card for "${brief}". Run: pandoras-router alloc --limit 99`);
   }
+  // ANOTHER BUILDER'S CLAIM, in the repo's shared claims channel. Not subject to --queued: this lane
+  // publishes its own claim to the same channel below and the channel refuses a row that meets an open
+  // one, so an override here could only fail later.
+  if (card.firesAfter && card.blockedBy?.external) {
+    die(`card "${card.lane}" is QUEUED on ${card.repo} behind ${card.firesAfter}.\n  This is a claim in the repo's shared claims channel, which --queued does not override. It clears when that builder deletes its row, or when the row expires.`);
+  }
   if (card.firesAfter && !allowQueued) {
     // Two different sentences, because "someone else is writing here" and "you never released your
     // own claim" want opposite responses. See openRefusal.
@@ -380,6 +389,16 @@ function main() {
     return { refusal: null, priorLane, resume, port, ledgerBranch, ledgerWorktree };
   };
 
+  // The row this lane publishes to the repo's claims channel, when the policy names one. A lane that
+  // declared `Touches: none` writes nothing and publishes nothing.
+  const channelRow = card.channel && card.scope.length
+    ? {
+      id: session, builder: SELF_BUILDER, opened: stamp,
+      paths: card.scope.filter((x) => !isTableEntry(x)), tables: card.scope.filter((x) => isTableEntry(x)),
+      what: `${card.lane}: ${chat}`,
+    }
+    : null;
+
   if (dry) {
     const p = planFrom(r.openLanes);
     if (p.refusal) die(p.refusal);
@@ -390,6 +409,7 @@ function main() {
           ? `(no worktree — ${plan_.why})`
           : `git -C ${card.repo} worktree add -b ${card.branch} ../${card.checkout} ${baseRef}`,
       `CLAIMS.md  += ${card.repo} | ${chat} | ${stamp} | ${session}`,
+      ...(channelRow ? [`CHANNEL    += ${card.channel.remote}/${card.channel.branch}:${card.channel.file}  ${channelRow.id}`] : []),
       `LANES.md   += OPEN | ${card.lane} | ${card.repo} | ${p.ledgerBranch} | ${p.ledgerWorktree} | ${p.port ?? '-'} | ${card.report} | ${card.scope.join(' ')} | ${session} | ${stamp} | ${baseSha ?? '-'}`,
     ];
     console.log(`lane-open DRY RUN — nothing was written.\n${plan.map((x) => `  ${x}`).join('\n')}`);
@@ -426,6 +446,18 @@ function main() {
     // session -> declared scope through it. One character of drift there already cost a close
     // (`dispatch-lane-x` vs `-x-w3`, matcher found nothing). So the identity
     // stays byte-identical and the marker sits where a human reads it.
+    // THE SHARED CLAIMS CHANNEL, before the local claim: the other builder must see this lane before it
+    // writes a byte. The publish re-checks the channel at the moment of writing and is refused if a
+    // row appeared since the allocator read it; a refusal stops the open with nothing written here.
+    if (channelRow) {
+      const rp = repoPolicy(r.policy, card.repo);
+      const pub = publishClaim(repoDir, card.channel, {
+        repo: card.repo, row: channelRow,
+        exclusive: normalizeScope(rp?.exclusive ?? [], card.repo), groups: groupsFor(rp, card.repo),
+        ignoreBuilders: [SELF_BUILDER], initFiles: DEPLOY_OFF_FILES,
+      });
+      if (!pub.ok) return { refusal: pub.refused ? `the ${card.repo} claims channel refused this lane's claim: ${pub.error}. Nothing was created.` : `could not publish this lane's claim to the ${card.repo} claims channel: ${pub.error}. Nothing was created.` };
+    }
     const claimLine = appendClaim(ROOT, {
       repo: card.repo, chat, stamp, session,
       note: p.resume.resume ? `RESUMED ${stamp} by lane-open — ${p.resume.why}` : null,
@@ -446,6 +478,7 @@ function main() {
         // not held by a lane with nowhere to work, and a NOTE says why. The OPEN row stays: this file is
         // append-only, and its missing checkout is exactly what the orphan probe reads as a freed slot.
         const released = releaseClaim(ROOT, session);
+        if (channelRow) releaseChannelClaim(repoDir, card.channel, { repo: card.repo, id: channelRow.id, by: 'lane-open, failed open' });
         recordNote(ROOT, card.lane, `WORKTREE-FAILED: git worktree add failed after the claim and OPEN row were written; ${released.length} claim line(s) released. Record the CLOSE with: pandoras-router close ${card.lane}`);
         return { refusal: `git worktree add failed for ${card.checkout}, after the claim and the OPEN row were written.\n  The claim was released (commented, in CLAIMS.md) and a WORKTREE-FAILED note is in LANES.md.\n  The OPEN row stands with no checkout, which the board reads as an orphan with its slot freed.\n  Record the CLOSE with: pandoras-router close ${card.lane}` };
       }

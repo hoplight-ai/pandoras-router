@@ -21,6 +21,10 @@
 // claim has no brief, so if the line does not carry its own reason then nobody arriving later can
 // tell a live writer from a crashed one, and every hand-release becomes a guess.
 //
+// A DIRECT CLAIM HOLDS THE WHOLE REPO, because it declares no files. That is how the allocator has
+// always read one: no lane opens beside it. `take` holds to the same rule from the other side, and is
+// refused while any lane or claim that may write is active on the repo, whatever the writer cap says.
+//
 // WHAT THIS DELIBERATELY DOES NOT DO: it never offers to delete somebody else's claim line. A
 // refusal that hands you a removal remedy is the defect Ops-BETA2 exists to fix; building a second
 // copy of it here would be building the bug on purpose.
@@ -34,19 +38,19 @@ import {
   appendToClaims,
   rewriteClaims,
   releaseClaim,
+  cellText,
+  typed,
+  shellActive,
   CLAIM_ACTIVE_HOURS,
 } from '../lib/claims.mjs';
+import { readArgs } from '../lib/open.mjs';
+import { readLanes } from '../lib/lanes.mjs';
 import { withLock } from '../lib/lock.mjs';
 import { localDate } from '../lib/naming.mjs';
 
 // THE WORKSPACE ROOT is the directory holding `_handoffs/` and your repos. It is NEVER the
 // package's own install location, so it comes from $PANDORAS_ROOT or the current directory.
 const ROOT = path.resolve(process.env.PANDORAS_ROOT || process.cwd());
-
-function arg(args, name, dflt = null) {
-  const i = args.indexOf(name);
-  return i >= 0 && args[i + 1] && !args[i + 1].startsWith('--') ? args[i + 1] : dflt;
-}
 
 function die(lines) {
   for (const l of lines) console.error(l);
@@ -57,25 +61,31 @@ function die(lines) {
  * A session-unique-ish id that is NOT derived from a lane. `dispatch-lane-<lane>` is lane-derived,
  * so two sessions of one lane produce byte-identical lines and no comparison can separate them —
  * measured, and it is the whole subject of Ops-BETA2. This one carries the wall clock, so two
- * direct claims a second apart are already distinguishable.
+ * direct claims a second apart are already distinguishable, and a number when the same title took
+ * another inside one second: a release goes by this id, and must not release both.
  */
-function directId(chat, now) {
+function directId(chat, now, rows) {
   const slug = String(chat)
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, '-')
     .replace(/^-|-$/g, '')
     .slice(0, 32) || 'dispatch';
   const t = now.toISOString().slice(11, 19).replace(/:/g, '');
-  return `direct-${slug}-${t}`;
+  const id = `direct-${slug}-${t}`;
+  let n = 1;
+  while (rows.some((r) => r.session === (n > 1 ? `${id}-${n}` : id))) n++;
+  return n > 1 ? `${id}-${n}` : id;
 }
 
 // ------------------------------------------------------------------ take
 
-function take(args) {
-  const repo = args.find((a) => !a.startsWith('--'));
-  const chat = arg(args, '--as');
-  const why = arg(args, '--why');
-  const idArg = arg(args, '--id');
+function take(argv) {
+  const args = readArgs(argv, { values: ['--as', '--why', '--id'] });
+  const repo = args.positional[0];
+  const chat = cellText(args.value['--as']);
+  // The reason is written on a comment line, where a `|` is only a character; a line break is not.
+  const why = String(args.value['--why'] ?? '').replace(/\s*[\r\n]+\s*/g, ' ').trim();
+  const idArg = cellText(args.value['--id']);
 
   if (!repo) die(['claim take REFUSED', '  no repo named.', '  usage: claim take <repo> --as "<chat title>" --why "<one line>"']);
   if (!chat) die(['claim take REFUSED', '  --as is required: the board prints this so a human knows who to ask.']);
@@ -87,6 +97,20 @@ function take(args) {
       '  on the line nobody arriving later can tell a live writer from a crashed one, and every',
       '  hand-release becomes a guess.',
       '  usage: claim take <repo> --as "<chat title>" --why "<one line>"',
+    ]);
+  }
+
+  // After the three above, which say what a missing --as or --why is for.
+  if (args.problem) {
+    die(['claim take REFUSED', `  ${args.problem}. Nothing was written.`, '  usage: claim take <repo> --as "<chat title>" --why "<one line>"']);
+  }
+
+  // The id comes back inside a command that is printed to be pasted, and quotes do not stop these.
+  if (shellActive(idArg)) {
+    die([
+      'claim take REFUSED',
+      '  --id may not contain $ ` " \\ ! a %NAME% or a control character: a shell acts on them even inside quotes, and',
+      '  the release command this prints has to be safe to paste. Nothing was written.',
     ]);
   }
 
@@ -111,11 +135,21 @@ function take(args) {
     const { rows } = readClaims(ROOT, now.getTime());
     const held = activeWriters(rows, repo);
 
-    if (held.length >= rp.writers) {
-      const lines = [
-        'claim take REFUSED — the repo is at its writer cap',
-        `  ${repo} allows ${rp.writers} writer(s) and ${held.length} active claim(s) hold it now:`,
-      ];
+    // Only a lane whose OPEN record declared `Touches: none` is known to write nothing here.
+    const writesNothing = new Set(readLanes(ROOT).filter((l) => l.status === 'OPEN' && l.declaredNone).map((l) => l.session));
+    const overlaps = held.some((h) => !h.session || !writesNothing.has(h.session));
+
+    if (held.length >= rp.writers || overlaps) {
+      const lines = held.length >= rp.writers
+        ? [
+          'claim take REFUSED — the repo is at its writer cap',
+          `  ${repo} allows ${rp.writers} writer(s) and ${held.length} active claim(s) hold it now:`,
+        ]
+        : [
+          'claim take REFUSED — a direct claim holds the whole repo, and somebody is writing in it',
+          `  ${repo} has room for ${rp.writers} writers, but only for lanes whose declared files do not overlap. A direct`,
+          '  claim declares none, so it overlaps every one of these. Write a brief with a `Touches:` line, or wait:',
+        ];
       for (const h of held) {
         lines.push(`    "${h.chat}" [${h.session || 'no session field'}] opened ${h.ageH.toFixed(1)}h ago`);
       }
@@ -123,11 +157,13 @@ function take(args) {
       lines.push('  SOMEBODY MAY BE WRITING RIGHT NOW. This tool does not tell you to delete their line,');
       lines.push('  and you should not: a claim is the only thing standing between two sessions and one');
       lines.push('  file. Work a different repo, or ask the holder in session.');
+      lines.push('  If one of them is a lane whose session has died, `pandoras-router board` lists it as ORPHANED with the');
+      lines.push('  command that closes it, and closing it releases its claim.');
       lines.push(`  A claim older than ${CLAIM_ACTIVE_HOURS}h reads as STALE on the board and stops blocking on its own.`);
       return { refused: lines };
     }
 
-    const session = idArg ?? directId(chat, now);
+    const session = idArg || directId(chat, now, rows);
     const stamp = now.toISOString().replace(/\.\d+Z$/, 'Z');
 
     // The comment block is the part that survives. A bare line with no reason is what produced the
@@ -135,7 +171,7 @@ function take(args) {
     const preamble = [
       `# HAND-TAKEN ${localDate(now)} by \`claim take\`, NOT a lane-open. There is no brief and no worktree.`,
       `# WHY: ${why}`,
-      '# Release it with: pandoras-router claim release --id ' + session,
+      '# Release it with: pandoras-router claim release --id ' + typed(session),
     ].join('\n');
 
     const line = `${repo} | ${chat} | ${stamp} | ${session}`;
@@ -154,13 +190,15 @@ function take(args) {
   console.log(`  why: ${why}`);
   console.log('');
   console.log('  Release it on stop clean. A claim you forget is a repo nobody else can fire:');
-  console.log(`    pandoras-router claim release --id ${session}`);
+  console.log(`    pandoras-router claim release --id ${typed(session)}`);
 }
 
 // ------------------------------------------------------------------ release
 
-function release(args) {
-  const id = arg(args, '--id');
+function release(argv) {
+  const args = readArgs(argv, { values: ['--id'], positionals: 0 });
+  const id = cellText(args.value['--id']); // spelled the way `take` wrote it
+  if (args.problem && id) die(['claim release REFUSED', `  ${args.problem}. Nothing was released.`]);
   if (!id) die(['claim release REFUSED', '  --id is required.', '  usage: claim release --id <session id>']);
 
   // The release and the marker rewrite below are one locked section, so no take or open can land
@@ -173,11 +211,12 @@ function release(args) {
     // kind of stale advice this seat spends its board reads cleaning up. The house convention in this
     // file is that a released block STAYS as history and gains a RELEASED line, so do that: rewrite the
     // instruction in place rather than deleting the block.
-    const marker = `# Release it with: pandoras-router claim release --id ${id}`;
+    // Both spellings: an id with a space in it was written without quotes until they were added.
+    const markers = [id, typed(id)].map((x) => `# Release it with: pandoras-router claim release --id ${x}`);
+    // Whole lines only: `--id ops` is also how the instruction for a live `--id ops-2` begins.
+    const done = `# RELEASED ${localDate(new Date())} by \`claim release --id ${id}\`. Not held any more.`;
     rewriteClaims(ROOT, (text) => ({
-      text: text.includes(marker)
-        ? text.split(marker).join(`# RELEASED ${localDate(new Date())} by \`claim release --id ${id}\`. Not held any more.`)
-        : text,
+      text: text.split('\n').map((l) => (markers.includes(l.trimEnd()) ? done : l)).join('\n'),
     }));
     return out;
   });
@@ -231,5 +270,7 @@ try {
 } catch (e) {
   // A lock held by a live process past the wait: print the refusal, which names the holder, not a stack.
   if (e?.code === 'LOCK_HELD' || e?.code === 'LOCK_NO_STATE') die([e.message]);
+  // The same for a policy file that refuses to load: its message already says which row and why.
+  if (/^(policy|md-table): /.test(e?.message)) die([`claim ${verb} REFUSED`, `  ${e.message}`, '  Run: pandoras-router check']);
   throw e;
 }

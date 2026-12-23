@@ -29,7 +29,9 @@
 //     on the `exit` event. A process killed by a signal releases nothing; its lock is case (a) above.
 //   - Every state-file write goes through `writeStateFile`, which REFUSES to write unless this process
 //     holds the lock for that root, and writes a temporary sibling then renames it over the target, so
-//     no reader ever sees a half-written file. The two-phase write is `replaceFromIndex` from
+//     no reader ever sees a half-written file. "Holds" is read off the DISK on every write, never
+//     remembered: a holder that was suspended past STALE_MS wakes up believing it still has a lock
+//     somebody else broke and took, and its write is refused by the new holder's name. The two-phase write is `replaceFromIndex` from
 //     lib/atomic.mjs, reused rather than written a second time.
 //
 // WHAT IT DELIBERATELY DOES NOT DO
@@ -45,9 +47,10 @@
 //   - Two narrow windows are named rather than closed. A holder on another host (or one stuck past
 //     STALE_MS) that releases at the very instant a breaker unlinks can lose a newer lock taken in
 //     between; and a breaker that dies holding `.lock.break` is cleared after GUARD_STALE_MS without a
-//     further guard. Both need a locked section to run for minutes, and the longest section this
-//     router has is two small file reads, two small writes and one `git worktree add`.
-//   - It never deletes a lock file whose holder is alive, and it never tells a human to.
+//     further guard. The second needs a breaker to stall for ten seconds between one read and one unlink;
+//     the first needs a holder past STALE_MS, which a slow git hook can be (see STALE_MS below).
+//     A process that loses its lock through either one is refused at its next write, as above.
+//   - It never deletes the lock of a live holder younger than STALE_MS, and it never tells a human to.
 
 import fs from 'node:fs';
 import os from 'node:os';
@@ -62,22 +65,28 @@ import { replaceFromIndex } from './atomic.mjs';
 
 /**
  * Past this age a lock is broken whoever holds it. FIVE MINUTES, and the number is headroom, not a
- * measurement of anything slow: the longest locked section here is lane-open's compare-and-set, which
- * is two small reads, two small appends and one `git worktree add`, seconds at the very worst. A lock
- * this old belongs to a process that is hung or gone, and every caller before this bound was refused
- * by name, so a human already had five minutes of refusals telling them which process to look at.
+ * bound on the work: most locked sections are a few small reads and writes, but three of them run git
+ * inside the lock (`open` a `git worktree add`, `land` a `git merge`, `revert` a `git revert`), and git
+ * runs the repository's own hooks with no time limit. So a slow hook can outlast both numbers here.
+ * Past WAIT_MS every other command refuses, naming the holder. Past this bound the next command may
+ * break the lock although its holder is still working, and the holder's own next write to the ledger is
+ * then refused (see writeStateFile): git has done its part and the record of it is missing, which the
+ * refusal says, rather than two writers at once.
  */
 export const STALE_MS = 5 * 60_000;
 
 /**
  * How long a caller waits for a live holder before refusing. SIXTY SECONDS: long enough to outlast a
- * worktree add on a large repo, short enough that a dispatcher stuck behind a hung holder hears about
+ * worktree add on a large repo (not a merge or commit hook that runs a test suite), short enough that a dispatcher stuck behind a hung holder hears about
  * it inside a minute rather than sitting silent until the stale bound.
  */
 export const WAIT_MS = 60_000;
 
 /** Between polls. Jittered so two waiters do not retry in lockstep forever. */
 const POLL_MS = 20;
+
+/** How long a holder keeps trying its own lock, or a state file, when the file is there and will not open. */
+const OWN_READ_MS = 2000;
 
 /**
  * Error codes from the exclusive-create attempt (`fs.openSync(file, 'wx')`) that mean "someone
@@ -133,19 +142,28 @@ function pidAlive(pid) {
   }
 }
 
-function readHolder(file) {
-  let raw;
-  let stat;
-  try {
-    raw = fs.readFileSync(file, 'utf8');
-    stat = fs.statSync(file);
-  } catch (e) {
-    if (e.code === 'ENOENT') return null;
-    throw e;
+/**
+ * What the lock file says: null when it is GONE, and only then. A file that is there and cannot be read
+ * for this instant, the same way a create can fail (see RETRYABLE_CREATE_CODES), is read again for up to
+ * `patienceMs` and then comes back with its error in `unreadable`. The two must not look alike: a process
+ * told its own lock was gone, because a scanner had the file open, stopped half-way through its records.
+ */
+function readHolder(file, patienceMs = 0) {
+  const deadline = Date.now() + patienceMs;
+  for (;;) {
+    try {
+      const raw = fs.readFileSync(file, 'utf8');
+      const { mtimeMs } = fs.statSync(file);
+      let holder = null;
+      try { holder = JSON.parse(raw); } catch { holder = null; }
+      return { raw, holder, mtimeMs, unreadable: null };
+    } catch (e) {
+      if (e.code === 'ENOENT') return null;
+      if (!RETRYABLE_CREATE_CODES.has(e.code)) throw e;
+      if (Date.now() >= deadline) return { raw: null, holder: null, mtimeMs: Date.now(), unreadable: e };
+    }
+    sleepSync(POLL_MS);
   }
-  let holder = null;
-  try { holder = JSON.parse(raw); } catch { holder = null; }
-  return { raw, holder, mtimeMs: stat.mtimeMs };
 }
 
 function describe(h) {
@@ -181,7 +199,7 @@ function tryBreak(root, judged, why, log) {
   try {
     fd = fs.openSync(guard, 'wx');
   } catch (e) {
-    if (e.code !== 'EEXIST') throw e;
+    if (!RETRYABLE_CREATE_CODES.has(e.code)) throw e;
     try {
       if (Date.now() - fs.statSync(guard).mtimeMs > GUARD_STALE_MS) fs.unlinkSync(guard);
     } catch { /* gone already, or another waiter cleared it */ }
@@ -201,7 +219,7 @@ function tryBreak(root, judged, why, log) {
 
 function releaseFile(file, nonce) {
   try {
-    const h = readHolder(file);
+    const h = readHolder(file, OWN_READ_MS);
     if (h?.holder?.nonce === nonce) fs.unlinkSync(file);
   } catch { /* already gone: nothing to release */ }
 }
@@ -244,19 +262,35 @@ export function acquireLock(root, { waitMs = WAIT_MS, log = (l) => console.error
   const body = JSON.stringify({ pid: process.pid, host: HOST, at: new Date().toISOString(), by: path.basename(process.argv[1] ?? 'node'), nonce });
   const deadline = Date.now() + waitMs;
   let last = null;
+  let createError = null;
   for (;;) {
     try {
       const fd = fs.openSync(file, 'wx');
       try { fs.writeSync(fd, body); } finally { fs.closeSync(fd); }
-      break;
+      // Created is not yet held. A process stalled between the create and the write leaves an empty
+      // file, which a waiter breaks after UNREADABLE_GRACE_MS; the bytes above then went nowhere.
+      if (readHolder(file, OWN_READ_MS)?.holder?.nonce === nonce) break;
     } catch (e) {
       if (!RETRYABLE_CREATE_CODES.has(e.code)) throw e;
+      createError = e;
     }
     const h = readHolder(file);
-    if (h) {
+    if (h?.holder?.nonce === nonce) break; // ours after all: only the read-back above failed
+    if (h && !h.unreadable) {
       last = h;
       const why = staleReason(h);
       if (why && tryBreak(root, h, why, log)) continue;
+    }
+    if (Date.now() >= deadline && !last && createError && createError.code !== 'EEXIST') {
+      // No lock file was ever seen, so there is no holder to name or to wait for: the directory
+      // itself refuses the create.
+      const e = /** @type {LockError} */ (new Error(
+        `lock REFUSED — the router's state lock ${path.relative(root, file)} could not be created: ${createError.message}.`
+        + `\n  Tried for ${Math.round(waitMs / 1000)}s. Nobody holds it, and nothing was written. Check that ${lockDir(root)} is writable.`,
+      ));
+      e.code = 'LOCK_HELD';
+      e.holder = null;
+      throw e;
     }
     if (Date.now() >= deadline) {
       const who = last ? describe(last) : 'a holder that released and was re-taken on every poll';
@@ -305,9 +339,41 @@ export function withLock(root, fn, opts = {}) {
   return out;
 }
 
-/** Does this process hold the lock for `root` right now? */
+/** Does this process hold the lock for `root` right now? Memory says it took it; the disk says it still has it. */
 export function holdsLock(root) {
-  return HELD.has(lockPath(root));
+  const mine = HELD.get(lockPath(root));
+  return Boolean(mine) && readHolder(lockPath(root), OWN_READ_MS)?.holder?.nonce === mine.nonce;
+}
+
+/** One file-system call on a state file, tried again while it fails the way a create can (see RETRYABLE_CREATE_CODES). */
+function patiently(call) {
+  const deadline = Date.now() + OWN_READ_MS;
+  for (;;) {
+    try { return call(); } catch (e) {
+      if (!RETRYABLE_CREATE_CODES.has(e.code) || Date.now() >= deadline) throw e;
+    }
+    sleepSync(POLL_MS);
+  }
+}
+
+/** A state file that could not be read or written, as a refusal every caller already prints by name. */
+function stateError(message) {
+  const e = /** @type {LockError} */ (new Error(message));
+  e.code = 'LOCK_NO_STATE';
+  return e;
+}
+
+/**
+ * A state file's text, or null when it does not exist, and only then. `existsSync` answers false for a
+ * file it could not look at too, and an append that believed it wrote a new ledger over the old one.
+ */
+export function readStateFile(file) {
+  try {
+    return patiently(() => fs.readFileSync(file, 'utf8'));
+  } catch (e) {
+    if (e.code === 'ENOENT') return null;
+    throw stateError(`state REFUSED — ${file} could not be read: ${e.message}.`);
+  }
 }
 
 /**
@@ -318,16 +384,32 @@ export function holdsLock(root) {
  * dispatchers happen to collide.
  */
 export function writeStateFile(root, file, text) {
-  if (!holdsLock(root)) {
+  const mine = HELD.get(lockPath(root));
+  if (!mine) {
     throw new Error(`writeStateFile REFUSED — ${file} is router state and this process does not hold ${lockPath(root)}. Wrap the write in withLock.`);
+  }
+  // One read, and everything below is decided from it: a second look could answer differently.
+  const now = readHolder(lockPath(root), OWN_READ_MS);
+  if (now?.holder?.nonce !== mine.nonce) {
+    const e = /** @type {LockError} */ (new Error(now?.unreadable
+      ? `lock REFUSED — this process took the router's state lock and cannot read it back to check it still holds it: ${now.unreadable.message}.`
+        + `\n  Tried for ${OWN_READ_MS / 1000}s. ${path.basename(file)} was not written.`
+        + `\n  Run the command again.`
+      : `lock REFUSED — this process took the router's state lock and has since lost it: it ran past the ${STALE_MS / 1000}s stale bound, so the lock was broken.`
+        + `\n  It is now ${now ? `held by ${describe(now)}` : 'free'}. ${path.basename(file)} was not written, because what this process read may be out of date.`
+        + `\n  Run the command again.`));
+    // The same code a caller already prints as a refusal: the lock is not this process's to write under.
+    e.code = 'LOCK_HELD';
+    e.holder = now?.holder ?? null;
+    throw e;
   }
   const r = replaceFromIndex({
     files: [file],
     readStaged: () => Buffer.from(text, 'utf8'),
-    statTarget: (f) => { try { return fs.statSync(f); } catch (e) { if (e.code === 'ENOENT') return null; throw e; } },
-    writeTmp: (tmp, bytes, mode) => fs.writeFileSync(tmp, bytes, { mode }),
-    rename: (tmp, f) => fs.renameSync(tmp, f),
+    statTarget: (f) => { try { return patiently(() => fs.statSync(f)); } catch (e) { if (e.code === 'ENOENT') return null; throw e; } },
+    writeTmp: (tmp, bytes, mode) => patiently(() => fs.writeFileSync(tmp, bytes, { mode })),
+    rename: (tmp, f) => patiently(() => fs.renameSync(tmp, f)),
     unlink: (tmp) => fs.unlinkSync(tmp),
   });
-  if (!r.ok) throw new Error(`writeStateFile: ${r.why}`);
+  if (!r.ok) throw stateError(`state REFUSED — ${file} could not be written and is as it was. ${r.why}`);
 }

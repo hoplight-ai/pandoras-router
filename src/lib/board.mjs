@@ -11,7 +11,7 @@
 // the same split lane-alloc.mjs's decide() uses for orphanVerdict. This function then calls
 // orphanVerdict itself and prints its verdict verbatim, never inventing a second opinion.
 
-import { sameLaneTwice } from './claims.mjs';
+import { sameLaneTwice, typed } from './claims.mjs';
 import { orphanVerdict, closedUnrenamedVerdict, recentCloses as recentClosesOf } from './lanes.mjs';
 
 /** @param {string|null|undefined} iso @param {number} now @returns {number|null} */
@@ -109,8 +109,9 @@ function laneHasClaim(lane, claims) {
 
 /**
  * ORPHANED LANES — an open lane whose worktree directory is gone, whose branch no longer exists,
- * whose declared report already landed on the bridge, or whose OPEN record has outlived
- * CLAIM_ACTIVE_HOURS with no CLOSE (all four decided by `orphanVerdict`, printed verbatim), PLUS
+ * or whose OPEN record has outlived CLAIM_ACTIVE_HOURS with no CLOSE (all three decided by
+ * `orphanVerdict`, printed verbatim; a filed report alone stopped being one of them on 2026-09-15),
+ * PLUS
  * one more case that function does not cover: an OPEN lane holding no claim in CLAIMS.md at all.
  * A lane can lose its claim (released by hand, or never written) while its LANES.md record still
  * reads OPEN, and that is exactly as orphaned as a missing worktree — nobody is holding the repo
@@ -142,7 +143,7 @@ function orphanedOf(lanes, claims, probes, now) {
       out.push({
         lane: l.lane, repo: l.repo, why,
         headline: `ORPHANED, slot freed, work state UNKNOWN — ${why}`,
-        closeCmd: `pandoras-router close ${l.lane}`,
+        closeCmd: `pandoras-router close ${typed(l.lane)} --apply`,
       });
     }
   }

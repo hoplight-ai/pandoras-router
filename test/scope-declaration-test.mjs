@@ -108,6 +108,14 @@ T('RED-PROOF declaration: a one-word item, or one that opens like a brief field,
     assert.deepEqual(scopeTokens(list(field)), ['src/a.ts'], field);
 });
 
+T('RED-PROOF declaration: a line that is nothing but a path continues the list, ticked or not', () => {
+  // The same line in backticks always did.
+  for (const next of ['src/b.ts', '  src/b.ts', '- src/b.ts', '* src/b.ts,\n- lib/c.ts'])
+    for (const label of ['Touches: `src/a.ts`', '- **Touches:** `src/a.ts`', 'Touches: src/a.ts'])
+      holds(`${label}\n${next}`, 'src/a.ts', 'src/b.ts', ...(next.includes('lib') ? ['lib/c.ts'] : []));
+  assert.deepEqual(scopeTokens('- **Touches:** `src/a.ts`\n- **Model:** medium\n- src/b.ts'), ['src/a.ts'], 'not past another field');
+});
+
 T('RED-PROOF declaration: a bare name joined on by a word, not a comma, is held', () => {
   for (const [rest, file] of [['and Makefile', 'Makefile'], ['and tests', 'tests/x.mjs'], ['plus tests', 'tests/x.mjs'], ['& Makefile', 'Makefile'], ['+ Makefile', 'Makefile'],
     ['(new) and the tests (new)', 'tests/x.mjs'], [', tests (new)', 'tests/x.mjs'], [',\nMakefile', 'Makefile'], [', *', 'any/file.ts']])

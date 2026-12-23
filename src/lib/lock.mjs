@@ -47,9 +47,10 @@
 //   - Two narrow windows are named rather than closed. A holder on another host (or one stuck past
 //     STALE_MS) that releases at the very instant a breaker unlinks can lose a newer lock taken in
 //     between; and a breaker that dies holding `.lock.break` is cleared after GUARD_STALE_MS without a
-//     further guard. Both need a process to stall for that long inside work that takes milliseconds.
+//     further guard. The second needs a breaker to stall for ten seconds between one read and one unlink;
+//     the first needs a holder past STALE_MS, which a slow git hook can be (see STALE_MS below).
 //     A process that loses its lock through either one is refused at its next write, as above.
-//   - It never deletes a lock file whose holder is alive, and it never tells a human to.
+//   - It never deletes the lock of a live holder younger than STALE_MS, and it never tells a human to.
 
 import fs from 'node:fs';
 import os from 'node:os';
@@ -64,16 +65,19 @@ import { replaceFromIndex } from './atomic.mjs';
 
 /**
  * Past this age a lock is broken whoever holds it. FIVE MINUTES, and the number is headroom, not a
- * measurement of anything slow: the longest locked section here is lane-open's compare-and-set, which
- * is two small reads, two small appends and one `git worktree add`, seconds at the very worst. A lock
- * this old belongs to a process that is hung or gone, and every caller before this bound was refused
- * by name, so a human already had five minutes of refusals telling them which process to look at.
+ * bound on the work: most locked sections are a few small reads and writes, but three of them run git
+ * inside the lock (`open` a `git worktree add`, `land` a `git merge`, `revert` a `git revert`), and git
+ * runs the repository's own hooks with no time limit. So a slow hook can outlast both numbers here.
+ * Past WAIT_MS every other command refuses, naming the holder. Past this bound the next command may
+ * break the lock although its holder is still working, and the holder's own next write to the ledger is
+ * then refused (see writeStateFile): git has done its part and the record of it is missing, which the
+ * refusal says, rather than two writers at once.
  */
 export const STALE_MS = 5 * 60_000;
 
 /**
  * How long a caller waits for a live holder before refusing. SIXTY SECONDS: long enough to outlast a
- * worktree add on a large repo, short enough that a dispatcher stuck behind a hung holder hears about
+ * worktree add on a large repo (not a merge or commit hook that runs a test suite), short enough that a dispatcher stuck behind a hung holder hears about
  * it inside a minute rather than sitting silent until the stale bound.
  */
 export const WAIT_MS = 60_000;

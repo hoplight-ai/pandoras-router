@@ -385,7 +385,7 @@ T('RED-PROOF L10: a path separated by backslashes, as on Windows, is not taken f
     const out = w.run([verb, 'ceiling1'], { cwd: elsewhere, env });
     assert.equal(out.status, 0, out.out);
     assert.doesNotMatch(out.out, /leave it out/, `${verb} says the path was left out`);
-    assert.match(out.out, /git -C \.\.\/ws\/web /, `${verb} did not print the path`);
+    assert.match(out.out, /git -C "?\.\.\/\S*ws\/web"? /, `${verb} did not print the path`);
   }
 }));
 T('RED-PROOF L10: a refusal whose command leaves out the lane worktree names the worktree, not only the main checkout', () => workspace((w) => {

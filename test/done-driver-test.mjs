@@ -1320,6 +1320,35 @@ T('RED-PROOF merged: main putting a file back after a squash it had edited is na
   });
 });
 
+T('RED-PROOF merged: an undo the lane has not landed, and an edit made on top of main taking the work back, are not merged', () => {
+  const flows = {
+    'main still holds what the lane has since undone': (w) => {
+      g(w.tree, ['revert', '--no-edit', 'HEAD']);
+      laneWork(w, 'app/b.txt');
+      w.neighbour('app/b.txt', 'app/b.txt, as the lane left it\n');
+    },
+    'a neighbour rewrote the file after the revert': (w) => {
+      g(w.tree, ['merge', '-q', '--no-edit', 'main']);
+      g(w.repo, ['revert', '--no-edit', 'HEAD']);
+      w.neighbour('app/one.txt', 'one, a neighbour\'s own\n');
+      g(w.tree, ['merge', '-q', '--no-edit', 'main']);
+      laneWork(w, 'app/b.txt');
+      w.land();
+    },
+  };
+  for (const [name, flow] of Object.entries(flows)) withLane((w) => {
+    laneWork(w, 'app/one.txt');
+    g(w.repo, ['merge', '-q', '--squash', BRANCH]);
+    commit(w.repo, 'the lane, squashed');
+    flow(w);
+    w.report();
+    const r = w.close();
+    mergedIs(r, 'no', name);
+    assert.match(r.gate('merged').note, /app\/one\.txt/);
+    notDone(r, name);
+  });
+});
+
 // ---------------------------------------------------------------- the rest
 T('RED-PROOF merged: a lane that reached main through another branch is held to its own files', () => {
   // The lane goes into an integration branch beside a neighbour, and that branch goes into main.

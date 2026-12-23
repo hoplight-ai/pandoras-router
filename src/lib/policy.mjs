@@ -10,6 +10,7 @@ import path from 'node:path';
 import { readTable } from './md-table.mjs';
 import { setModels } from './briefs.mjs';
 import { parseVerifyHeader } from './liveness.mjs';
+import { MAX_TIMER_MS } from './build.mjs';
 
 export function policyFile(root) {
   return path.join(root, '_handoffs', '_lanes', 'POLICY.md');
@@ -60,7 +61,11 @@ export function loadPolicy(root) {
 
   const repos = new Map();
   for (const r of readTable(text, 'repos')) {
-    if (!r.repo) continue;
+    if (!r.repo) {
+      // A wholly blank row is spacing. A row with values and no name is a repo nobody can route to.
+      if (!Object.entries(r).some(([k, v]) => k !== '__line' && v)) continue;
+      throw new Error(`policy: the repos table has a row with no repo name (tier "${r.tier}", dispatch "${r.dispatch}", url "${printableUrl(r.url)}")`);
+    }
     if (repos.has(r.repo)) throw new Error(`policy: repo "${r.repo}" appears twice in the repos table`);
     if (!DEPLOY.has(r.deploy)) throw new Error(`policy: repo "${r.repo}" has deploy "${r.deploy}"; must be one of ${[...DEPLOY].join(', ')}`);
     const writers = Number(r.writers);
@@ -89,15 +94,18 @@ export function loadPolicy(root) {
     // be wrong, and the line that reads it is the cheap place to say so. `-` still means the repo
     // declares no url at all.
     const url = String(r.url ?? '').trim();
-    if (url !== '-' && !/^https?:\/\//i.test(url))
-      throw new Error(`policy: repo "${r.repo}" has url "${url}"; must be an absolute http(s) URL`);
+    if (url !== '-') checkUrl(url, `repo "${r.repo}"`);
+
+    const port = r.port === '-' ? null : Number(r.port);
+    if (port !== null && (!Number.isInteger(port) || port < 1 || port > 65535))
+      throw new Error(`policy: repo "${r.repo}" has port "${r.port}"; must be a whole number from 1 to 65535, or - for no dev server`);
 
     repos.set(r.repo, {
       repo: r.repo,
       tier,
       writers,
       dispatch: r.dispatch,
-      port: r.port === '-' ? null : Number(r.port),
+      port,
       deploy: r.deploy,
       verify: parseVerify(r.repo, r.verify),
       // OPTIONAL, and absent means the npm path exactly as before. See parseBuild below.
@@ -135,7 +143,9 @@ export function loadPolicy(root) {
   //
   //   repo     the repo this row configures (one row per repo)
   //   url      absolute http(s) URL to GET
-  //   expect   a string that must appear in the response body, or `-` for "200 is enough"
+  //   expect   a string that must appear in the response body, or `-` for "200 is enough". A blank
+  //            is refused, the same as a blank build: a short row or a misspelled column reads as
+  //            blank, and passing any page that answers 200 has to be somebody's decision
   //   auth     `-` | `basic:<ENV_VAR>` | `cookie:<ENV_VAR>` | `header:<Name>:<ENV_VAR>`
   //            the value is read from that environment variable at probe time, never from the table
   //   timeout  milliseconds, or `-` for the default
@@ -147,6 +157,7 @@ export function loadPolicy(root) {
       const rec = repos.get(l.repo);
       if (!rec) throw new Error(`policy: liveness table names "${l.repo}", which is not in the repos table`);
       if (rec.liveness) throw new Error(`policy: repo "${l.repo}" appears twice in the liveness table`);
+      if (!l.expect) throw new Error(`policy: liveness row for "${l.repo}" has no expect value; name the string the page must carry, or write \`-\` for "a 200 is enough"`);
       rec.liveness = parseLiveness(l.repo, l);
     }
   }
@@ -169,6 +180,7 @@ export function loadPolicy(root) {
     for (const t of readTable(text, 'traps')) {
       const rec = repos.get(t.repo);
       if (!rec) throw new Error(`policy: traps table names "${t.repo}", which is not in the repos table`);
+      if (!t.trap) throw new Error(`policy: traps table has a row for "${t.repo}" with no trap`);
       rec.traps.push(t.trap);
     }
   }
@@ -226,6 +238,23 @@ export function parseModels(text) {
   return out;
 }
 
+/** A url safe to print: a username and password never reach a message. */
+const printableUrl = (url) => String(url ?? '').replace(/\/\/.*@/, '//<credentials>@');
+
+/**
+ * A url the router will GET or print. Refused: anything that is not absolute http(s) with a host, and
+ * one carrying a username or password. The probe could never send that one (fetch refuses it), and a
+ * card, a verdict and an error message all print the url.
+ */
+function checkUrl(url, who) {
+  let parsed = null;
+  try { parsed = new URL(url); } catch { /* reported below */ }
+  if (!/^https?:\/\//i.test(url) || !parsed)
+    throw new Error(`policy: ${who} has url "${printableUrl(url)}"; must be an absolute http(s) URL`);
+  if (parsed.username || parsed.password)
+    throw new Error(`policy: ${who} has a url carrying a username or password (host ${parsed.host}). A credential is named, never written here: use the liveness table's auth column`);
+}
+
 const AUTH_FORMS = 'one of "-", "basic:<ENV_VAR>", "cookie:<ENV_VAR>", "header:<Name>:<ENV_VAR>"';
 
 /**
@@ -234,8 +263,7 @@ const AUTH_FORMS = 'one of "-", "basic:<ENV_VAR>", "cookie:<ENV_VAR>", "header:<
  */
 export function parseLiveness(repo, row) {
   const url = String(row.url ?? '').trim();
-  if (!/^https?:\/\//i.test(url))
-    throw new Error(`policy: liveness row for "${repo}" has url "${url}"; must be an absolute http(s) URL`);
+  checkUrl(url, `liveness row for "${repo}"`);
 
   const expectRaw = String(row.expect ?? '').trim();
   const expect = expectRaw === '' || expectRaw === '-' ? null : expectRaw;
@@ -244,8 +272,9 @@ export function parseLiveness(repo, row) {
   let timeoutMs = 10000;
   if (timeoutRaw && timeoutRaw !== '-') {
     timeoutMs = Number(timeoutRaw);
-    if (!Number.isInteger(timeoutMs) || timeoutMs < 1)
-      throw new Error(`policy: liveness row for "${repo}" has timeout "${timeoutRaw}"; must be a positive integer of milliseconds`);
+    // The upper bound is Node's: a longer timer fires after 1 ms, and every probe would "time out".
+    if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > MAX_TIMER_MS)
+      throw new Error(`policy: liveness row for "${repo}" has timeout "${timeoutRaw}"; must be a positive integer of milliseconds, at most ${MAX_TIMER_MS}`);
   }
 
   const authRaw = String(row.auth ?? '').trim();

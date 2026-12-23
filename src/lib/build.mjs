@@ -43,6 +43,8 @@ export const BUILD_TIMEOUT_MS = 15 * 60_000;
 export const BUILD_MAX_OUTPUT_BYTES = 64 * 1024;
 /** How long a build has to exit after SIGTERM before its process group gets SIGKILL. */
 export const BUILD_KILL_GRACE_MS = 2000;
+/** The longest delay a Node timer holds. Past it Node sets the timer to 1 ms, so a longer limit is no limit. */
+export const MAX_TIMER_MS = 2 ** 31 - 1;
 
 /**
  * The time limit from the environment, or the default with the reason a value was not used.

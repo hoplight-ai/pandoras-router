@@ -166,7 +166,7 @@ T('RED-PROOF a url with no host, or carrying a username and password, is refused
   const inLiveness = (url) => policyText('| https://web.example.com/ |', `| ${url} |`);
   for (const at of [inRepos, inLiveness]) {
     assert.throws(() => load(at('https://')), /must be an absolute http\(s\) URL/, 'a scheme with no host loaded');
-    assert.throws(() => load(at('https://probe:hunter2@web.example.com')), (e) => {
+    assert.throws(() => load(at('https://probe:hunter2@web.example.com')), (/** @type {any} */ e) => {
       assert.match(e.message, /username or password/);
       assert.doesNotMatch(e.message, /hunter2/, 'the refusal printed the password');
       return true;

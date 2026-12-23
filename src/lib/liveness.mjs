@@ -15,7 +15,7 @@
 // POLICY.md's optional `liveness` table declares all of it (see policy.mjs's parseLiveness):
 //
 //   url      the absolute http(s) URL to GET
-//   expect   a string that must appear in the response body, or nothing for "200 is enough"
+//   expect   a string that must appear in the response body, or `-` for "200 is enough"
 //   auth     `-`, `basic:<ENV_VAR>`, `cookie:<ENV_VAR>`, or `header:<Name>:<ENV_VAR>`
 //   timeout  milliseconds
 //

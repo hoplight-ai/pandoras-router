@@ -16,7 +16,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { loadPolicy, policyFile } from './policy.mjs';
-import { loadPrefixes, prefixFile, classifyBridge } from './prefixes.mjs';
+import { loadPrefixes, prefixFile, classifyBridge, editDistanceAtMostOne } from './prefixes.mjs';
+import { readTable } from './md-table.mjs';
 import { readClaims, CLAIM_ACTIVE_HOURS, sameLaneTwice, claimsFile } from './claims.mjs';
 import { readLanes, lanesFile, closedUnrenamedVerdict } from './lanes.mjs';
 import { laneIdFor } from './naming.mjs';
@@ -55,6 +56,30 @@ export function checkWorkspace(root) {
 
 // ---------------------------------------------------------------------------------------------- POLICY.md
 
+/** Every table loadPolicy reads. A marker naming anything else is read by nothing. */
+const POLICY_TABLES = ['seats', 'repos', 'surfaces', 'liveness', 'exclusive', 'traps', 'ownership', 'env', 'models'];
+
+/**
+ * MISSPELLINGS LOADPOLICY CANNOT SEE. Every table but `repos` is optional, and so is the `build`
+ * column, so a misspelled marker or column heading looks to the loader exactly like one nobody
+ * wrote: the exclusive paths are not held, the declared build is not run, and nothing complains.
+ */
+function checkPolicySpelling(text, file, problems) {
+  for (const m of text.matchAll(/<!--\s*tables?\s*[:=]?\s*([\w-]+)\s*-->/gi)) {
+    if (/^<!--\s*table:/i.test(m[0]) && POLICY_TABLES.includes(m[1].toLowerCase())) continue;
+    problems.push({
+      file,
+      severity: 'error',
+      message: `the marker ${m[0]} is not one the router reads, so the table under it does nothing. A marker is <!-- table: NAME -->, with NAME one of ${POLICY_TABLES.join(', ')}`,
+    });
+  }
+  const columns = Object.keys(readTable(text, 'repos')[0]);
+  const near = columns.includes('build') ? null : columns.find((c) => c.startsWith('build') || editDistanceAtMostOne(c, 'build'));
+  if (near) {
+    problems.push({ file, severity: 'error', message: `the repos table has a column "${near}" and no "build", so every repo is built with npm and the commands in it are never run. Name the column "build"` });
+  }
+}
+
 function checkPolicy(root, problems, counts) {
   const file = rel(root, policyFile(root));
   let policy;
@@ -68,6 +93,7 @@ function checkPolicy(root, problems, counts) {
     problems.push({ file, severity: 'error', message: e.message });
     return;
   }
+  checkPolicySpelling(fs.readFileSync(policyFile(root), 'utf8'), file, problems);
   for (const r of policy.repos.values()) {
     counts.reposChecked++;
     if (r.url && r.verify.kind === 'none') {

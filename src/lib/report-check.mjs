@@ -119,22 +119,37 @@ function reportFence(lines) {
 // THE WORD ALONE IS NOT THE CLAIM. `STATUS: NOT DONE`, `80% DONE`, `DONE?` and the template's own
 // `DONE | PARTIAL | BLOCKED` all contain the word DONE and none of them says it. Each reads PARTIAL,
 // the same standing rule a report with no status word gets.
-const DONE_TAKEN_BACK = [
-  /(?:\bnot|n['\u2019]t|\bnever|\bnearly|\balmost|\bmostly|\bpartly|\bhalf|(?<!\d)\d{1,2}(?:\.\d+)?\s*%)[\s*_-]+(?:(?:yet|quite|fully|entirely|all)[\s*_-]+)*DONE\b/i,
-  /\bDONE[\s*_]*\?/,
-  /\bDONE[\s*_]*(?:[|/]|\bor\b)[\s*_]*(?:PARTIAL|BLOCKED)\b/,
-  /\b(?:PARTIAL|BLOCKED)[\s*_]*(?:[|/]|\bor\b)[\s*_]*(?:DONE|(?:PARTIAL|BLOCKED)[\s*_]*(?:[|/]|\bor\b)[\s*_]*DONE)\b/,
-];
-
-/** The status one line declares: its first status word, unless the line takes a DONE back. */
-function wordOn(line) {
-  const m = line.match(STATUS_WORDS);
-  if (!m) return null;
-  return m[1] === 'DONE' && DONE_TAKEN_BACK.some((r) => r.test(line)) ? 'PARTIAL' : m[1];
+//
+// On a STATUS: line the answer is the first status word, and it is a DONE only when nothing stands in
+// front of it: `NOT`, `3/5` and `FAILED (build` all take it back, and no list of such words is ever
+// complete. What follows is prose about the lane and is not judged, a question mark and a choice
+// nobody made excepted, so `DONE. The two items NOT DONE last pass now pass` is a DONE.
+const ALL_OF_IT = /^\W*(?:100\s*%|(\d+)\s*(?:\/|of)\s*\1)\W*$/i;
+const UNMADE_CHOICE = /^\s*(?:\?|(?:[|/,]|or\b)\s*(?:NOT\s+DONE|PARTIAL|BLOCKED)\b\s*(?:$|[|/,.>)]|or\b))/;
+function wordAfterStatus(value) {
+  const text = value.replace(/[*_`"'\u2018\u2019\u201c\u201d\\[\]]/g, ' ');
+  const m = STATUS_WORDS.exec(text);
+  if (!m || m[1] !== 'DONE') return m ? m[1] : null;
+  const before = text.slice(0, m.index);
+  const heldBack = /[\p{L}\p{N}]/u.test(before) && !ALL_OF_IT.test(before);
+  return heldBack || UNMADE_CHOICE.test(text.slice(m.index + 4)) ? 'PARTIAL' : 'DONE';
 }
 
-// A line that opens with `STATUS:`, in any case, after nothing but markup or a `lane: … |` header.
-const STATUS_LINE = /^[\s*_#-]*(?:lane\b[^\n]*[|\u00b7]\s*)?STATUS[\s*_]*[:=][\s*_`]*([a-z<].*)$/i;
+// Anywhere else (a heading, a bold word, a header line) words in front of DONE are its subject, so
+// only the plain ways of taking it back are read.
+const TAKEN_BACK = /(?:\bnot|n['\u2019]t|\bnever|\bnearly|\balmost|\bmostly|\bpartly|\bhalf|(?<!\d)\d{1,2}(?:\.\d+)?\s*%)[\s*_-]+(?:(?:yet|quite|fully|entirely|all)[\s*_-]+)*DONE\b|\bDONE[\s*_]*\?/i;
+
+/** The status one line declares, or null when it has no status word. */
+function wordOn(line) {
+  const status = line.match(/STATUS[\s*_`]*[:=](.*)$/i);
+  if (status) return wordAfterStatus(status[1]);
+  const m = line.match(STATUS_WORDS);
+  return m && m[1] === 'DONE' && TAKEN_BACK.test(line) ? 'PARTIAL' : (m?.[1] ?? null);
+}
+
+// A line that opens with `STATUS:`, in any case, after nothing but markup, a mark, a list number or a
+// `lane: ... |` header. A `>` quote is not one. What follows starts with a word, so `status: 200` is not.
+const STATUS_LINE = /^[^\p{L}\p{N}>]*(?:\d+[.)]\s*)?(?:lane\b.*[|\u00b7]\s*)?STATUS[\s*_`]*[:=]([^\p{L}\p{N}]*\p{L}.*)$/iu;
 
 /**
  * A DONE HAS TO SURVIVE THE REPORT'S OWN `STATUS:` LINES. The reader below stops at the first word
@@ -154,7 +169,8 @@ function holdDown(lines, found) {
   for (let i = 0; i < lines.length; i++) {
     const m = lines[i].match(STATUS_LINE);
     if (!m || transcripts.some((b) => i >= b.start && i < b.end)) continue;
-    const word = wordOn(m[1].replace(/\b(done|partial|blocked)\b/gi, (w) => w.toUpperCase()));
+    // Lower case counts too, `done` only as the answer itself: `Status: all tests done` is a sentence.
+    const word = wordAfterStatus(m[1].replace(/\b(?:partial|blocked)\b|^\W*(?:not\s+)?done\b/gi, (w) => w.toUpperCase()));
     if (word === 'DONE') said = true;
     else if (word) return { ...found, word, line: i };
     else other ??= i;
@@ -162,7 +178,10 @@ function holdDown(lines, found) {
   return said || other === null ? found : { ...found, word: 'PARTIAL', line: other };
 }
 
-function findStatus(lines) {
+function findStatus(raw) {
+  // A caller that split on \n alone still holds the \r of a report saved on Windows, and `$` does not
+  // match in front of one: no STATUS: line would be read.
+  const lines = raw.map((l) => l.replace(/\r$/, ''));
   const found = firstStatus(lines);
   return found && holdDown(lines, found);
 }
@@ -236,20 +255,44 @@ function evidenceLines(lines) {
 }
 
 // AN EMPTY LABEL IS NOT EVIDENCE. The label with nothing after it, or with the template's placeholder
-// still in it, used to pass. What counts is text on the label's own line or, when that is bare, on the
-// next line that is not blank, a heading, or the fence closing the block the label sits in.
-const PLACEHOLDER = /^[\s*_`>.-]*(?:none|n\/?a|todo|tbd|tba|pending|<[^>]*>)?[\s*_`.-]*$/i;
+// still in it, used to pass. What counts is text on the label's own line or, when that is bare, below
+// it: past blank lines, rules, comments, a bare `Tests:` label and, under an Evidence heading, its own
+// subheadings, and no further than the next heading, the report's next label, or the end of the fenced
+// block the label sits in.
+const PLACEHOLDER = /^[^\p{L}\p{N}]*(?:none(?:\s+yet)?|n\/?a|todo|tbd|tba|pending)[^\p{L}\p{N}]*$/iu;
+const NEXT_LABEL = /^[\s*_#>`-]*(?:next(?:\s+steps?)?|finding|status|evidence|roadmap row|side-file|design-gate|overruled)[\s*_`]*:/i;
+const BARE_LABEL = /^[\s*_-]*[\p{L}\p{N}][\p{L}\p{N} ]*[*_]*:[\s*_]*$/u;
+/** 'text', 'placeholder' for a word that only holds the place, or 'nothing'. A `<https://...>` is text. */
+function weigh(text) {
+  const bare = text.replace(/<(https?:[^>]*)>/gi, '$1').replace(/<[^>]*>/g, (tag) => (/\p{L}/u.test(tag) ? ' todo ' : ' '));
+  if (!/[\p{L}\p{N}]/u.test(bare)) return 'nothing';
+  return PLACEHOLDER.test(bare) ? 'placeholder' : 'text';
+}
 
-function hasEvidence(lines) {
-  const closers = new Set(fencedBlocks(lines).map((b) => b.end));
+function hasEvidence(raw) {
+  const lines = raw.join('\n').replace(/<!--[\s\S]*?(?:-->|$)/g, (c) => c.replace(/[^\n]/g, '')).split('\n');
+  const blocks = fencedBlocks(lines);
   return lines.some((l, i) => {
-    const m = l.match(/^\s*[*_#\->\s]*Evidence\b[\s*_]*:(.*)$/i) ?? l.match(/^#{1,6}\s*\**Evidence\b()/i);
-    if (!m) return false;
-    if (!PLACEHOLDER.test(m[1])) return true;
-    if (/[a-z<]/i.test(m[1])) return false;
-    let n = i + 1;
-    while (n < lines.length && lines[n].trim() === '') n++;
-    return n < lines.length && !closers.has(n) && !/^\s*#{1,6}\s/.test(lines[n]) && !PLACEHOLDER.test(lines[n].replace(/^\s*(```+|~~~+).*$/, 'a pasted run'));
+    const label = l.match(/^\s*[*_#\->\s]*Evidence\b[\s*_]*:(.*)$/i);
+    const heading = l.match(/^(#{1,6})\s*\**Evidence\b/i);
+    if (!label && !heading) return false;
+    if (label && label[1].replace(/[\s*_]/g, '')) return weigh(label[1]) === 'text';
+    for (let n = i + 1; n < lines.length; n++) {
+      if (blocks.some((b) => b.end === n && b.start <= i)) return false; // the label's own block ends here
+      const block = blocks.find((b) => b.start === n + 1);
+      if (block) {
+        if (lines.slice(block.start, block.end).some((x) => weigh(x) === 'text')) return true;
+        n = block.end;
+        continue;
+      }
+      const under = lines[n].match(/^\s*(#{1,6})\s/);
+      if (under && heading && under[1].length > heading[1].length) continue;
+      if (under || NEXT_LABEL.test(lines[n]) || TAIL_HEADING.test(lines[n])) return false;
+      if (BARE_LABEL.test(lines[n])) continue;
+      const w = weigh(lines[n]);
+      if (w !== 'nothing') return w === 'text';
+    }
+    return false;
   });
 }
 
@@ -313,7 +356,7 @@ function checkFile(file) {
 // the filename first, and only a name with no date falls back to a stat.
 function checkText(text, file) {
   const abs = path.resolve(file);
-  const lines = String(text ?? '').split('\n');
+  const lines = String(text ?? '').split(/\r?\n/);
   const { date, via } = fileDate(abs, lines);
 
   if (isBrief(lines)) {

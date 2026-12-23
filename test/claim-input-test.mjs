@@ -128,6 +128,41 @@ T('RED-PROOF claim arguments: a flag\'s value is never read as the repo, and an 
   });
 });
 
+T('RED-PROOF a policy or prefix file that refuses to load: open and claim print its message, not a stack trace', () => {
+  withWorkspace((ws) => {
+    brief(ws, 'Web-ALPHA1-One.md', 'web', '`src/a.ts`');
+    const lanes = path.join(ws, '_handoffs', '_lanes');
+    const open = ['open', 'Web-ALPHA1-One.md', '--chat', 'Web ALPHA1'];
+    const take = ['claim', 'take', 'web', '--as', 'Web', '--why', 'x'];
+    const refused = (args, says) => {
+      const r = cli(ws, ...args);
+      assert.notEqual(r.status, 0);
+      assert.doesNotMatch(r.out, /\n\s+at /, `${args[0]} printed a stack trace`);
+      assert.match(r.out, /REFUSED/);
+      assert.match(r.out, says);
+    };
+    const policy = path.join(lanes, 'POLICY.md');
+    const text = fs.readFileSync(policy, 'utf8');
+    fs.writeFileSync(policy, text.replace('| 5173 | push |', '| 5173 | sideways |'));
+    for (const args of [take, open]) refused(args, /deploy "sideways"/);
+    fs.writeFileSync(policy, text);
+    fs.rmSync(path.join(lanes, 'PREFIXES.md'));
+    refused(open, /PREFIXES\.md/);
+    assert.deepEqual(live(ws), []);
+  });
+});
+
+T('RED-PROOF started through a linked directory, open still runs: it does not print nothing and exit 0', () => {
+  withWorkspace((ws) => {
+    const linked = path.join(ws, 'linked');
+    // A junction needs no privilege on Windows, and the type is ignored everywhere else.
+    fs.symlinkSync(path.join(REPO, 'src'), linked, 'junction');
+    const r = spawnSync(process.execPath, [path.join(linked, 'bin', 'lane-open.mjs')], { cwd: ws, env: { ...process.env, PANDORAS_ROOT: ws }, encoding: 'utf8' });
+    assert.match(r.stderr, /usage: pandoras-router open/, `exit ${r.status} and no output`);
+    assert.equal(r.status, 2);
+  });
+});
+
 T('CRLF records and a missing final newline: lines still read, still release, and an append starts its own line', () => {
   withWorkspace((ws) => {
     const at = path.join(ws, '_handoffs', '_lanes', 'CLAIMS.md');

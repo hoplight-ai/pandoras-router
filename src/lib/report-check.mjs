@@ -466,7 +466,9 @@ export function collect(target) {
 // hand-rolled parser that could drift from the one the verdict sweep actually runs.
 export { checkFile, checkText, findStatus, STATUS_WORDS };
 
-const invokedDirectly = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+// Both sides with links resolved: Node resolves them in import.meta.url and not in argv[1].
+const real = (p) => { try { return fs.realpathSync.native(p); } catch { return path.resolve(p); } };
+const invokedDirectly = process.argv[1] && real(process.argv[1]) === real(fileURLToPath(import.meta.url));
 if (invokedDirectly) {
   const args = process.argv.slice(2);
   if (!args.length) {

@@ -109,10 +109,10 @@ T('RED-PROOF two exclusive paths written in one cell are refused, not read as on
 });
 
 T('RED-PROOF two exclusive paths in one cell are refused however they are separated, and a path with a space in it still loads', () => {
-  for (const cell of ['db/functions,src/gen', 'db/functions src/gen', 'db/functions; src/gen', 'db/functions and src/gen', 'db/functions<br>src/gen', '`db/functions src/gen`']) {
+  for (const cell of ['db/functions,src/gen', 'db/functions src/gen', 'db/functions; src/gen', 'db/functions and src/gen', 'db/functions<br>src/gen', '`db/functions src/gen`', 'schema.sql seed.sql', 'package.json and yarn.lock']) {
     assert.throws(() => load(policyText(EXCLUSIVE, `| \`api\` | ${cell} |`)), /one path per row/, `${cell} was read as one path`);
   }
-  for (const cell of ['docs/Meeting notes.md', 'My Files', 'src/a+b', 'src/@scope/x (old)']) {
+  for (const cell of ['docs/Meeting notes.md', 'Release 1.2 notes.md', 'My Files', 'src/a+b', 'src/@scope/x (old)']) {
     assert.ok(load(policyText(EXCLUSIVE, `| \`api\` | \`${cell}\` |`)).repos.get('api').exclusive.includes(cell), `${cell} is one path`);
   }
 });
@@ -150,6 +150,45 @@ T('a real marker whose table is not directly under it is still refused, never re
   }
   assert.throws(() => load(`${example('POLICY.md')}\n${M}\n\nMore of them:\n\n| repo | path |\n|---|---|\n| \`api\` | \`src/gen\` |\n`), /twice/, 'a second table was dropped in silence');
   assert.deepEqual(load(policyText(M, `Exclusive: ${M}`)).repos.get('api').exclusive, load(example('POLICY.md')).repos.get('api').exclusive, 'words before the marker always loaded');
+});
+
+T('RED-PROOF a marker dressed up as a mention, when it is the only one for its table, is refused and not dropped', () => {
+  const M = '<!-- table: exclusive -->';
+  for (const to of [
+    `Marker: \`${M}\``,
+    `### Paths \`${M}\``,
+    `Exclusive ${M}\n\n### The list`,
+    `Marker: \`${M}\`\n\n### The list`,
+    `Example:\n\n\`\`\`\n${M}\n\n| repo | path |\n|---|---|\n| \`web\` | \`x\` |\n\`\`\`\n\nMarker: \`${M}\``,
+  ]) {
+    withWorkspace(policyText(M, to), (root) => {
+      assert.throws(() => loadPolicy(root), /exclusive/, `the exclusive table under ${JSON.stringify(to)} was dropped in silence`);
+      assert.notDeepEqual(checkWorkspace(root).problems, []);
+    });
+  }
+  // The table left out, and a sentence about it: nothing was dropped, so nothing is refused.
+  const without = example('POLICY.md').replace(/<!-- table: exclusive -->\n\n(\|.*\n)+/, '').replace('## Seats', () => `This file has no \`${M}\` table.\n\n## Seats`);
+  assert.deepEqual(load(without).repos.get('api').exclusive, []);
+});
+
+T('RED-PROOF a marker shown in a fenced example is not a marker, before the real table or after it', () => {
+  const M = '<!-- table: exclusive -->';
+  const block = (marker, open, close = open) => `${open}\n${marker}\n\n| repo | path |\n|---|---|\n| \`web\` | \`x\` |\n${close}\n`;
+  const real = load(example('POLICY.md'));
+  const cases = {
+    'after the table': `${example('POLICY.md')}\nTo hold a path:\n\n${block(M, '```markdown', '```')}`,
+    'before the table': policyText('## Seats', `${block(M, '```')}\n## Seats`),
+    'fenced with tildes': `${example('POLICY.md')}\n${block(M, '~~~')}`,
+    'after a one-line code span that is not a fence': policyText('## Seats', `\`\`\`npm test\`\`\`\n\n${block(M, '```')}\n## Seats`),
+    'with a tilde line inside it': policyText('## Seats', `${block(M, '```\n~~~', '```')}\n## Seats`),
+    'as a placeholder': `${example('POLICY.md')}\n${block('<!-- table: name -->', '```')}`,
+  };
+  for (const [where, policy] of Object.entries(cases)) {
+    withWorkspace(policy, (root) => {
+      assert.deepEqual(checkWorkspace(root).problems.map((p) => p.message), [], `an example ${where}`);
+      for (const repo of ['api', 'web']) assert.deepEqual(loadPolicy(root).repos.get(repo).exclusive, real.repos.get(repo).exclusive, `an example ${where} was read as the table`);
+    });
+  }
 });
 
 T('RED-PROOF a marker misspelled in more than one letter is named by check too', () => {
@@ -301,9 +340,17 @@ T('RED-PROOF readTable: a row left behind by a comment, a sentence, a heading or
     '<!-- note -->\n3 | 4\n',
     '\n### More\n\n| 3 | 4 |\n',
     '\n| 3 | 4 |\n| | |\n',
+    '\n> | 3 | 4\n',
+    '\n```\n| 5 | 6 |\n```\n\n| 3 | 4 |\n',
   ]) {
     assert.throws(() => read(after), /ignored/, `the row was dropped in silence: ${JSON.stringify(after)}`);
   }
+});
+
+T('a table that is itself fenced is read as it always was, and a row cut off inside the same fence is still refused', () => {
+  const fenced = (after) => readTable(`\`\`\`\n<!-- table: t -->\n\n| a | b |\n|---|---|\n| 1 | 2 |\n${after}\`\`\`\n\nMore.\n`, 't').length;
+  assert.equal(fenced(''), 1);
+  assert.throws(() => fenced('\n| 3 | 4 |\n'), /ignored/);
 });
 
 T('RED-PROOF readTable: what is not a row is not refused as one', () => {
@@ -314,6 +361,8 @@ T('RED-PROOF readTable: what is not a row is not refused as one', () => {
     '\n<!--\n| 3 | 4 |\n-->\n',
     '\nTo add one:\n\n```\n| 3 | 4 |\n```\n',
     '\n| x | y\n|---|---\n| 1 | 2\n',
+    '\nTo add one:\n\n~~~\n| 3 | 4 |\n~~~\n',
+    '\n> | x | y |\n> |---|---|\n> | 1 | 2 |\n',
     '\r\n## Next\r\n',
   ]) {
     assert.equal(read(after), 1, JSON.stringify(after));

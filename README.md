@@ -305,11 +305,13 @@ surprise on the day it matters.
 - **The two command guards in `hooks/`, `guard-irreversible.mjs` and `guard-report-overwrite.mjs`,
   are Node pattern matchers.** They use Node built-ins only: no bash, no Python. The
   irreversible-action guard refuses what it can see on the command line or in the SQL string: every
-  spelling of force-push, branch deletion, worktree removal and history rewrite, `git clean -f`,
-  `rm` with a recursive and a force flag, schema and unbounded row changes, and a git alias defined
-  on the same line. A command hidden in a script file, a `sh -c "$(cat x)"`, or SQL sent through a
-  file or a stored procedure walks past it. Both guards fail closed on input they can't read as a
-  JSON object.
+  spelling of force-push, branch deletion, worktree removal and history rewrite (`reset --hard`, a
+  rebase or `pull --rebase`, `filter-branch`, `filter-repo`, a reflog expiry), `git clean -f`, `rm`
+  with a recursive and a force flag, schema and unbounded row changes, and a git alias defined on
+  the same line. `git commit --amend` isn't on that list: it's routine until the commit is pushed,
+  and publishing it after that takes a force-push. A command hidden in a script file, a
+  `sh -c "$(cat x)"`, or SQL sent through a file or a stored procedure walks past it. Both guards
+  fail closed on input they can't read as a JSON object.
 - **The unlock phrase has no default.** It's a human-confirmation protocol, not a secret: the way a
   person, not an agent, says yes to one action no commit can undo. Set `PANDORAS_UNLOCK_PHRASE` to a
   phrase of your own; unset or blank, nothing unlocks the guard in that session and every gated

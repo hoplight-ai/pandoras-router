@@ -102,11 +102,11 @@ T('H3: a soft reset, a merging pull and a plain `-c` stay ungated', () => all('a
 
 // ---------------------------------------------------------------- H4: rm and git clean
 T('RED-PROOF H4: a tab, a quoted flag, a closing quote or a quoted `&` in a name does not hide a forced recursive rm', () => all('deny', bash, [
-  'rm\t-rf\tbuild', 'rm "-rf" build', 'bash -c "rm build -rf"', '(rm -r build -f)', 'rm -r "a & b" -f', 'rm.exe -rf build',
+  'rm\t-rf\tbuild', 'rm "-rf" build', 'bash -c "rm build -rf"', '(rm -r build -f)', "ssh host 'rm build -rf'", 'rm -r "a & b" -f', 'rm.exe -rf build',
 ]));
 T('RED-PROOF H4: `git clean -Xf` is a forced clean', () => all('deny', bash, ['git clean -Xf', 'git clean -dXf']));
 T('H4: ordinary deletes stay ungated', () => all('allow', bash, [
-  'rm -r build', 'rm -f a.log', 'rm -r build; rm -f a.log', 'rm "my file"', 'git clean -n', 'git clean -ndX',
+  'grep "rm -rf" notes.txt', "rg 'git push -f' docs", 'rm -r build', 'rm -f a.log', 'rm -r build; rm -f a.log', 'rm "my file"', 'git clean -n', 'git clean -ndX',
 ]));
 
 // ---------------------------------------------------------------- H5: a single-quoted message ends at its quote

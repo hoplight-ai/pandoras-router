@@ -185,11 +185,13 @@ export function readLanes(root) {
 
 export function parseLanes(text) {
   const byLane = new Map();
+  const earlier = new Map(); // lane -> its record from before the latest OPEN row
   for (const raw of text.split('\n')) {
     const line = raw.trim();
     if (!line || line.startsWith('#')) continue;
     const p = line.split('|').map((x) => x.trim());
     if (p[0] === 'OPEN' && p.length >= 10) {
+      earlier.set(p[1], byLane.get(p[1]));
       byLane.set(p[1], {
         lane: p[1], repo: p[2], branch: p[3], worktree: p[4], port: p[5], report: p[6],
         scope: decodeScope(p[7]), declaredNone: p[7].trim() === SCOPE_NONE, session: p[8], opened: p[9],
@@ -246,6 +248,15 @@ export function parseLanes(text) {
     } else if (p[0] === 'NOTE' && p.length >= 3) {
       const rec = byLane.get(p[1]);
       if (rec) rec.notes = [...(rec.notes ?? []), p[2]];
+      // A RESUME goes on with the branch the pass before it left, so that pass's work is this lane's too.
+      // The new OPEN row records main as it stands now, which may already hold that work: measured from
+      // there, a lane that landed in its first pass has changed nothing and can never close DONE.
+      const before = earlier.get(p[1]);
+      if (rec && before && p[2].startsWith('RESUME:') && before.repo === rec.repo && before.branch === rec.branch) {
+        const { base, land, landCount, revert } = before;
+        Object.assign(rec, { base, land, landCount, revert });
+        earlier.delete(p[1]);
+      }
     } else if (p[0] === 'KIND' && p.length >= 3) {
       // Backfill for a CLOSE row written before the classifier existed. Folds onto the lane's
       // record the same way a CLOSE's own kind field would; a lane with no record yet (its CLOSE

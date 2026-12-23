@@ -45,7 +45,7 @@ import { fileURLToPath } from 'node:url';
 import { loadPolicy, repoPolicy } from '../lib/policy.mjs';
 import { loadPrefixes, classify } from '../lib/prefixes.mjs';
 import { readLanes, recordClose, laneKey, reportedUnlandedVerdict, reportOnBridge } from '../lib/lanes.mjs';
-import { releaseClaim, claimsFile } from '../lib/claims.mjs';
+import { releaseClaim } from '../lib/claims.mjs';
 import { withLock } from '../lib/lock.mjs';
 import { git, gitRaw, repoDirFor, isRepo } from '../lib/gitread.mjs';
 import { probeLiveness, probeShaEcho, probeHeaderEcho, scriptProofVerdict, LIVE_SKIPPED } from '../lib/liveness.mjs';
@@ -126,10 +126,11 @@ const BROUGHT_MAIN = new RegExp(`^(?:(?:merge|pull)(?: [^: ]+)* ${MAIN}: Fast-fo
 
 /**
  * The lane's changes, newest first, each as the paths it changed and the two commits to read them in.
- * `touched` is every path the lane's commits changed on the way, for the scope gate.
- * @returns {{changes: Array<{paths:string[], was:string, is:string, touched:string[]}>, why: string|null}}
+ * `touched` is every path the lane's commits changed on the way, for the scope gate. `pastLand` says the
+ * lane has work newer than the merge its LAND record names, so that merge no longer stands for all of it.
+ * @returns {{changes: Array<{paths:string[], was:string, is:string, touched:string[]}>, why: string|null, pastLand?: boolean}}
  */
-function laneChanges({ repoDir, rec, tip, base, baseSha }) {
+function laneChanges({ repoDir, rec, tip, base, BASE, baseSha }) {
   const unread = { changes: [], why: 'git could not list the paths this branch touched' };
   const lines = (args) => git(repoDir, args)?.split('\n').filter(Boolean) ?? null;
   const contained = base === tip;
@@ -148,20 +149,29 @@ function laneChanges({ repoDir, rec, tip, base, baseSha }) {
   }
 
   const landMerge = rec.land?.merge ? git(repoDir, ['rev-parse', '--verify', '--quiet', `${rec.land.merge}^{commit}`]) : null;
+  const landTip = rec.land?.tip ? git(repoDir, ['rev-parse', '--verify', '--quiet', `${rec.land.tip}^{commit}`]) : null;
   /** What one merge brought onto the line it was made on, from the side that holds `own`. */
   const landing = (merge, own) => {
     const [first, ...sides] = lines(['rev-parse', `${merge}^@`]) ?? [];
     const side = sides.find((p) => !own || git(repoDir, ['merge-base', '--is-ancestor', own, p]) !== null);
     if (!side) return null;
+    // That side can be an integration branch, or a neighbour's the lane was merged into: what the lane
+    // brought to it is read from the lane's own newest commit there, and what the side made of those files
+    // after that is what it landed.
+    const at = own ?? side;
     const fork = git(repoDir, ['merge-base', first, side]);
-    const paths = fork && diffPaths(repoDir, fork, side);
-    const touched = logPaths(repoDir, side, `^${first}`);
+    const cut = git(repoDir, ['merge-base', first, at]);
+    const landed = fork && diffPaths(repoDir, fork, side);
+    const net = cut && diffPaths(repoDir, cut, at);
+    const walked = logPaths(repoDir, at, `^${first}`);
     // A file only the landing itself changed, such as a conflict's resolution, is on main because of it.
     const extra = diffPaths(repoDir, first, merge);
-    if (!paths || !touched || !extra) return null;
+    if (!landed || !net || !walked || !extra) return null;
+    const mine = [...new Set([...net, ...walked])];
     return [
-      { paths, was: fork, is: side, touched: [...new Set([...paths, ...touched])] },
-      { paths: extra.filter((p) => !paths.includes(p)), was: first, is: merge, touched: [] },
+      { paths: mine.filter((p) => landed.includes(p)), was: fork, is: side, touched: mine },
+      { paths: mine.filter((p) => !landed.includes(p)), was: cut, is: at, touched: [] },
+      { paths: extra.filter((p) => !landed.includes(p)), was: first, is: merge, touched: [] },
     ];
   };
 
@@ -169,7 +179,7 @@ function laneChanges({ repoDir, rec, tip, base, baseSha }) {
     if (!landMerge) return { changes, why: contained ? 'the branch is contained in main and no base was recorded at OPEN, so which paths it changed could not be measured' : null };
     // Work made after that merge and already on main has nothing to tell it from a neighbour's.
     if (contained && git(repoDir, ['merge-base', '--is-ancestor', tip, landMerge]) === null) return { changes, why: 'the branch moved on along main after the merge the LAND record names, and no base was recorded at OPEN, so which of those commits are its own could not be measured' };
-    const landed = landing(landMerge, null);
+    const landed = landing(landMerge, landTip) ?? landing(landMerge, null);
     return landed ? { changes: [...changes, ...landed], why: null } : unread;
   }
 
@@ -185,18 +195,19 @@ function laneChanges({ repoDir, rec, tip, base, baseSha }) {
   const landings = [];
   // A bare pull brings main in only when main is what the branch follows. Otherwise it is the lane's own
   // branch, pushed from another checkout.
-  const follows = git(repoDir, ['rev-parse', '--symbolic-full-name', `refs/heads/${rec.branch}@{upstream}`]);
-  const broughtMain = (said) => BROUGHT_MAIN.test(said) || (BARE_PULL.test(said) && follows === 'refs/remotes/origin/main');
+  const follows = git(repoDir, ['for-each-ref', '--format=%(upstream)', `refs/heads/${rec.branch}`]);
+  const broughtMain = (said) => BROUGHT_MAIN.test(said) || (BARE_PULL.test(said) && new RegExp(`^${MAIN}$`).test(follows ?? ''));
   const seen = new Set(); // commits a landing already accounts for
   const brought = new Set(); // commits the branch only moved to, because main was there
-  const unexplained = new Set();
+  const unexplained = new Map(); // commit -> where the branch was reset to after it had been there
+  const resets = [];
   /** Measure one commit the branch has been at. false means git could not. */
   const add = (commit, said) => {
     if (!shared.has(commit) || seen.has(commit)) return true;
     const onto = REBASED.exec(said)?.[1];
     if (broughtMain(said) || onto === commit) { brought.add(commit); return true; }
     if (mainLine.includes(commit)) {
-      if (!onto && !MADE_HERE.test(said) && !MERGED_IN.test(said)) { unexplained.add(commit); return true; }
+      if (!onto && !MADE_HERE.test(said) && !MERGED_IN.test(said)) { unexplained.set(commit, [...resets]); return true; }
       const parents = lines(['rev-parse', `${commit}^@`]);
       if (!parents) return false;
       const from = onto ?? parents[0];
@@ -222,13 +233,17 @@ function laneChanges({ repoDir, rec, tip, base, baseSha }) {
     return true;
   };
   if (landMerge && inMain.has(landMerge)) {
-    const found = landing(landMerge, null);
+    const found = landing(landMerge, landTip) ?? landing(landMerge, null);
     const landed = lines(['rev-list', landMerge, `^${landMerge}^1`]);
     if (!found || !landed) return unread;
     for (const c of landed) seen.add(c);
     landings.push({ at: mainLine.indexOf(landMerge), found });
   }
-  for (const entry of reflog) if (!add(entry.slice(0, entry.indexOf(' ')), entry.slice(entry.indexOf(' ') + 1))) return unread;
+  for (const entry of reflog) {
+    const [commit, said] = [entry.slice(0, entry.indexOf(' ')), entry.slice(entry.indexOf(' ') + 1)];
+    if (!add(commit, said)) return unread;
+    if (/^reset: moving to /.test(said)) resets.push(commit);
+  }
   landings.sort((a, b) => a.at - b.at);
 
   // A reflog that does not reach back to where the lane was cut has lost entries, and an entry on main's
@@ -236,11 +251,15 @@ function laneChanges({ repoDir, rec, tip, base, baseSha }) {
   const oldest = reflog.at(-1)?.split(' ')[0];
   const whole = oldest !== undefined && git(repoDir, ['merge-base', '--is-ancestor', oldest, rec.base]) !== null;
   const recorded = landMerge && rec.land.tip === tip;
-  const lost = [...unexplained].some((c) => !seen.has(c) && !brought.has(c));
+  // A move the lane has since taken back, by resetting to a commit from before it, is not one it still holds.
+  const lost = [...unexplained].some(([c, after]) => !seen.has(c) && !brought.has(c) && after.every((r) => git(repoDir, ['merge-base', '--is-ancestor', c, r]) !== null));
+  const landAt = mainLine.indexOf(landMerge ?? '');
+  const pastLand = landAt >= 0 && (changes.some((c) => c.paths.length) || landings.some((l) => l.at < landAt && l.found.some((f) => f.paths.length)));
+
   if (shared.size && !recorded && (!whole || lost)) {
-    return { changes: [...changes, ...landings.flatMap((l) => l.found)], why: `part of ${rec.branch} is on main, and ${whole ? 'its reflog does not say how it got there' : 'its reflog does not reach back to OPEN'} and no LAND record names this tip, so which of those commits are the lane's could not be measured` };
+    return { changes: [...changes, ...landings.flatMap((l) => l.found)], pastLand, why: `part of ${rec.branch} is on main, and ${whole ? 'its reflog does not say how it got there' : 'its reflog does not reach back to OPEN'} and no LAND record names this tip, so which of those commits are the lane's could not be measured${whole ? `. A fast-forward to a commit id or to FETCH_HEAD reads like this: put the branch back on the lane's own last commit, bring main in by name with git merge ${BASE}, and close again` : ''}` };
   }
-  return { changes: [...changes, ...landings.flatMap((l) => l.found)], why: null };
+  return { changes: [...changes, ...landings.flatMap((l) => l.found)], why: null, pastLand };
 }
 
 /** Compare each path at the lane's last change to it with main. */
@@ -306,7 +325,7 @@ function gateMerged({ repoDir, gitRepo, rec, tip, BASE, baseSha, fetched, worktr
   const base = baseSha ? git(repoDir, ['merge-base', baseSha, tip]) : null;
   if (!base) return skip(`could not compute merge-base(${BASE}, ${rec.branch}); ${BASE} may not be fetched`);
 
-  const own = laneChanges({ repoDir, rec, tip, base, baseSha });
+  const own = laneChanges({ repoDir, rec, tip, base, BASE, baseSha });
   const paths = comparePaths(repoDir, own.changes, baseSha);
   const total = paths.length;
   const unread = paths.filter((p) => p.verdict === 'UNMEASURED').map((p) => p.path);
@@ -449,7 +468,7 @@ async function gateGreen({ checkoutDir, run, repoDir, gitRepo, rec, rp, tip, BAS
 //
 // `gradeGates` treats `skip` as a failure, which is the point: an unmeasured deployment cannot
 // grade DONE.
-async function gateLive({ rp, rec, tip, repoDir, gitRepo, checkoutDir, proofOverride }) {
+async function gateLive({ rp, rec, tip, pastLand, repoDir, gitRepo, checkoutDir, proofOverride }) {
   const verify = rp.verify ?? { kind: 'none' };
   const label = verifyFormLabel(verify);
   const out = (v, extra = '') => ({ value: v.value === LIVE_SKIPPED ? 'skip' : v.value, note: `${label}: ${v.why}${extra}` });
@@ -492,8 +511,9 @@ async function gateLive({ rp, rec, tip, repoDir, gitRepo, checkoutDir, proofOver
   // sha and header: a commit echo compared against the lane's commit by containment.
   // A placeholder in the ledger (a dash) resolves to nothing, like any other unknown revision.
   const resolve = (rev) => (gitRepo && rev ? git(repoDir, ['rev-parse', '--verify', '--quiet', `${rev}^{commit}`]) : null);
+  // Work done after the recorded landing, in this pass or a resumed one, is not in that merge.
   const lc = laneCommitFor({
-    landMerge: resolve(rec.land?.merge),
+    landMerge: pastLand ? null : resolve(rec.land?.merge),
     branchTip: tip,
   });
   const sha = lc.sha ?? '';
@@ -585,7 +605,7 @@ async function main() {
   const buildLeft = laneTree && merged.left ? (uncommittedPaths(laneTree, rec.scope ?? []) ?? []).filter((p) => !merged.left.includes(p)) : [];
 
   // ---- live
-  const live = await gateLive({ rp, rec, tip, repoDir, gitRepo, checkoutDir, proofOverride });
+  const live = await gateLive({ rp, rec, tip, pastLand: merged.own?.pastLand ?? false, repoDir, gitRepo, checkoutDir, proofOverride });
 
   // ---- in-scope
   //
@@ -788,7 +808,7 @@ async function main() {
     });
     // The claim is keyed on the session the OPEN row recorded, the same join key lane-open wrote it
     // under. Released as commented history, never deleted; see releaseRewrite in lib/claims.mjs.
-    const released = rec.session && rec.session !== '?' && fs.existsSync(claimsFile(ROOT)) ? releaseClaim(ROOT, rec.session) : [];
+    const released = rec.session && rec.session !== '?' ? releaseClaim(ROOT, rec.session) : [];
     return { released };
   });
   if (written.refused) {
@@ -856,11 +876,11 @@ function statusWordOf(text) {
 // through a linked directory this compared unequal, and the close printed nothing and exited 0.
 const real = (p) => { try { return fs.realpathSync.native(p); } catch { return path.resolve(p); } };
 if (process.argv[1] && real(process.argv[1]) === real(fileURLToPath(import.meta.url))) {
-  // A LOCK_HELD refusal names the live holder, and a policy or prefix table that will not load names
+  // A lock refusal names the live holder, or the state file that cannot be read, and a policy or prefix table that will not load names
   // the row. Print that, not a stack that buries it.
   main().catch((e) => {
     const said = String(e?.message ?? e);
-    const refusal = e?.code === 'LOCK_HELD' ? said : /^(policy|prefixes|md-table): /.test(said) ? `REFUSED: ${said}` : null;
+    const refusal = e?.code === 'LOCK_HELD' || e?.code === 'LOCK_NO_STATE' ? said : /^(policy|prefixes|md-table): /.test(said) ? `REFUSED: ${said}` : null;
     console.error(refusal ?? String(e?.stack ?? e));
     process.exit(1);
   });

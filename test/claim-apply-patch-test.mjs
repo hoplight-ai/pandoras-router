@@ -9,7 +9,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { replaceFromIndex } from '../src/lib/atomic.mjs';
 
 const REPO = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -23,10 +23,12 @@ function withRepo(make, fn) {
   const git = (...a) => execFileSync('git', ['-C', dir, '-c', 'user.name=t', '-c', 'user.email=t@example.com', '-c', 'commit.gpgsign=false', '-c', 'core.autocrlf=false', ...a], { encoding: 'utf8', stdio: 'pipe' });
   const at = (...p) => path.join(dir, ...p);
   const read = (...p) => fs.readFileSync(at(...p), 'utf8');
-  const apply = ({ patch = 'fix.patch', cwd = dir } = {}) => {
+  const apply = ({ patch = 'fix.patch', cwd = dir, preload = null } = {}) => {
     const env = { ...process.env };
     delete env.PANDORAS_REPO;
-    const r = spawnSync(process.execPath, [path.join(REPO, 'src', 'bin', 'router.mjs'), 'apply', patch], { cwd, env, encoding: 'utf8' });
+    const r = spawnSync(process.execPath, preload
+      ? ['--import', pathToFileURL(preload).href, path.join(REPO, 'src', 'bin', 'apply-atomic.mjs'), patch]
+      : [path.join(REPO, 'src', 'bin', 'router.mjs'), 'apply', patch], { cwd, env, encoding: 'utf8' });
     return { status: r.status, out: `${r.stdout}${r.stderr}` };
   };
   try {
@@ -186,6 +188,58 @@ T('a patch that climbs out of the repository, does not apply, or is not a patch 
       assert.equal(read('a.txt'), 'a1\na2\n', name);
     }
     assert.ok(!fs.existsSync(at('..', 'evil')));
+  });
+});
+
+T('RED-PROOF apply refuses a patch that removes a submodule before it writes anything', () => {
+  withRepo(({ at }) => fs.writeFileSync(at('a.txt'), 'A1\na2\n'), ({ at, git, read, apply, status }) => {
+    const sha = git('rev-parse', 'HEAD').trim();
+    fs.mkdirSync(at('vendored'));
+    git('update-index', '--add', '--cacheinfo', `160000,${sha},vendored`);
+    git('commit', '-q', '-m', 'add a submodule');
+    for (const [name, tail] of [
+      ['removed', ''],
+      ['replaced by a file', 'diff --git a/vendored b/vendored\nnew file mode 100644\n--- /dev/null\n+++ b/vendored\n@@ -0,0 +1 @@\n+x\n'],
+    ]) {
+      fs.writeFileSync(at('fix.patch'), `diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1,2 +1,2 @@\n-a1\n+A1\n a2\n`
+        + `diff --git a/vendored b/vendored\ndeleted file mode 160000\nindex ${sha}..${'0'.repeat(40)}\n--- a/vendored\n+++ /dev/null\n@@ -1 +0,0 @@\n-Subproject commit ${sha}\n${tail}`);
+      const r = apply();
+      assert.equal(read('a.txt'), 'a1\na2\n', `${name}: a.txt was replaced before the submodule stopped it`);
+      assert.notEqual(r.status, 0, name);
+      assert.match(r.out, /REFUSED[\s\S]*submodule[\s\S]*vendored/, name);
+      assert.deepEqual(status(), [], `${name}: nothing is left staged`);
+    }
+  });
+});
+
+T('RED-PROOF apply keeps the file when a patch changes only the case of its name and the disk does not tell the two apart', () => {
+  withRepo(({ at }) => fs.writeFileSync(at('a.txt'), 'A1\na2\n'), ({ at, git, apply }) => {
+    fs.writeFileSync(at('readme.md'), 'one\ntwo\nthree\nfour\n');
+    git('add', 'readme.md');
+    git('commit', '-q', '-m', 'readme');
+    fs.writeFileSync(at('fix.patch'), 'diff --git a/readme.md b/README.md\nsimilarity index 80%\nrename from readme.md\nrename to README.md\n--- a/readme.md\n+++ b/README.md\n@@ -1,4 +1,4 @@\n-one\n+ONE\n two\n three\n four\n');
+    // A disk that ignores case, on any platform: inside this repo every path node touches is folded.
+    // (Where the disk really does, the fold changes nothing.)
+    const preload = at('.git', 'fold.mjs');
+    fs.writeFileSync(preload, `
+      import fs from 'node:fs';
+      const dir = ${JSON.stringify(path.basename(at('.')))};
+      const fold = (p) => {
+        const i = typeof p === 'string' ? p.indexOf(dir) : -1;
+        return i < 0 ? p : p.slice(0, i + dir.length) + p.slice(i + dir.length).toLowerCase();
+      };
+      for (const name of ['statSync', 'lstatSync', 'existsSync', 'readFileSync', 'writeFileSync', 'mkdirSync', 'rmSync', 'unlinkSync', 'renameSync']) {
+        const real = fs[name];
+        fs[name] = (p, ...rest) => real(fold(p), ...rest.map((a, i) => (name === 'renameSync' && i === 0 ? fold(a) : a)));
+      }
+    `);
+    const r = apply({ preload });
+    const names = fs.readdirSync(at('.')).filter((f) => f.toLowerCase() === 'readme.md');
+    assert.equal(names.length, 1, `the only copy of the file was removed; apply said: ${r.out}`);
+    // An older git on a disk that really ignores case refuses this patch itself, and the file stands as it was.
+    if (r.status !== 0) { assert.match(r.out, /does not apply cleanly/); return; }
+    assert.equal(fs.readFileSync(at(names[0]), 'utf8'), 'ONE\ntwo\nthree\nfour\n');
+    assert.doesNotMatch(r.out, /removed: readme\.md/, 'and nothing says it was removed');
   });
 });
 

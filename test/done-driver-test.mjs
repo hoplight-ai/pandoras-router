@@ -614,6 +614,71 @@ T('RED-PROOF merged: work reverted after a first landing is not covered by a sec
   });
 });
 
+/** One file squashed onto main and merged back into the lane, then a second change of the lane's. */
+const squashedThen = (w, between) => {
+  laneWork(w, 'app/one.txt');
+  g(w.repo, ['merge', '-q', '--squash', BRANCH]);
+  commit(w.repo, 'the lane, squashed');
+  g(w.tree, ['merge', '-q', '--no-edit', 'main']);
+  between();
+  laneWork(w, 'app/b.txt');
+};
+const squashAgain = (w) => {
+  g(w.repo, ['checkout', '-q', BRANCH, '--', 'app']);
+  commit(w.repo, 'the lane, squashed again');
+  g(w.tree, ['merge', '-q', '--no-edit', 'main']);
+  w.report();
+};
+const takenBack = (w) => { g(w.repo, ['revert', '--no-edit', 'HEAD']); g(w.tree, ['merge', '-q', '--no-edit', 'main']); };
+
+T('RED-PROOF merged: work main took back is still missing after the lane merged that revert into itself', () => {
+  for (const second of ['squash', 'merge']) {
+    withLane((w) => {
+      squashedThen(w, () => takenBack(w));
+      if (second === 'squash') squashAgain(w); else { w.land(); w.report(); }
+      const r = w.close();
+      mergedIs(r, 'no', `the second landing by ${second}`);
+      assert.match(r.gate('merged').note, /app\/one\.txt/);
+      notDone(r, 'the first file is gone from main');
+    });
+  }
+});
+
+T('merged: a file that is back where it started by the lane\'s own hand, or back on main again, is not missing', () => {
+  const flows = {
+    'the lane reverted it itself': (w) => squashedThen(w, () => { write(w.tree, 'app/one.txt', 'one, as main had it\n'); commit(w.tree, 'on purpose'); }),
+    'main took it back, and the lane then agreed in a commit of its own': (w) => squashedThen(w, () => {
+      g(w.repo, ['revert', '--no-edit', 'HEAD']);
+      write(w.tree, 'app/one.txt', 'one, as main had it\n');
+      commit(w.tree, 'on purpose');
+      g(w.tree, ['merge', '-q', '--no-edit', 'main']);
+    }),
+    'main took it back and then put it back': (w) => squashedThen(w, () => { takenBack(w); g(w.repo, ['revert', '--no-edit', 'HEAD']); g(w.tree, ['merge', '-q', '--no-edit', 'main']); }),
+    'it stayed on main': (w) => squashedThen(w, () => {}),
+    'a neighbour edited it, and the lane took that in': (w) => squashedThen(w, () => { w.neighbour('app/one.txt', 'one, edited since\n'); g(w.tree, ['merge', '-q', '--no-edit', 'main']); }),
+    'the lane dropped it while merging main, which never had it': (w) => {
+      laneWork(w, 'app/one.txt');
+      w.neighbour();
+      g(w.tree, ['merge', '-q', '--no-commit', '--no-ff', 'main']);
+      g(w.tree, ['checkout', '-q', 'main', '--', 'app/one.txt']);
+      g(w.tree, ['commit', '-q', '-m', 'bring main in, without the first change']);
+      laneWork(w, 'app/b.txt');
+    },
+    'the lane was rebased onto main': (w) => { laneWork(w, 'app/one.txt'); w.neighbour(); g(w.tree, ['rebase', '-q', 'main']); laneWork(w, 'app/b.txt'); },
+  };
+  for (const [name, flow] of Object.entries(flows)) {
+    for (const land of [squashAgain, (w) => { w.land(); w.report(); }]) {
+      withLane((w) => {
+        flow(w);
+        land(w);
+        const r = w.close();
+        mergedIs(r, 'yes', name);
+        assert.equal(r.status, 'DONE', `${name}: ${r.stdout}`);
+      });
+    }
+  }
+});
+
 T('RED-PROOF merged: with the reflog gone and no LAND record, whose commits a contained branch holds is unmeasured', () => {
   withLane((w) => {
     honest(w);

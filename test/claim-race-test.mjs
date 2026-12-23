@@ -214,6 +214,19 @@ T('RED-PROOF failed worktree add: when git leaves a checkout behind, the refusal
   });
 });
 
+T('RED-PROOF a queued open names every live holder it would run beside, because --queued overrides all of them', () => {
+  return withWorkspace((ws) => {
+    brief(ws, 'Web-ALPHA1-One.md', 'web', '`src/a.ts`');
+    brief(ws, 'Web-BETA1-Two.md', 'web', '`src/b.ts`');
+    assert.equal(cli(ws, ['open', 'Web-ALPHA1-One.md', '--chat', 'First holder']).status, 0);
+    assert.equal(cli(ws, ['open', 'Web-BETA1-Two.md', '--chat', 'Second holder']).status, 0);
+    brief(ws, 'Web-GAMMA1-Three.md', 'web', '`src`');
+    const r = cli(ws, ['open', 'Web-GAMMA1-Three.md', '--chat', 'Third']);
+    assert.notEqual(r.status, 0);
+    for (const who of ['First holder', 'Second holder']) assert.ok(r.out.includes(who), `the refusal leaves out "${who}": ${r.out.split('\n').slice(0, 3).join(' / ')}`);
+  });
+});
+
 // ---------------------------------------------------------------- run
 let pass = 0;
 const fails = [];

@@ -108,6 +108,24 @@ T('RED-PROOF declaration: a one-word item, or one that opens like a brief field,
     assert.deepEqual(scopeTokens(list(field)), ['src/a.ts'], field);
 });
 
+T('RED-PROOF declaration: a bold field below a finished one-line declaration is the brief\'s next field', () => {
+  const read = (text, want) => assert.deepEqual(scopeTokens(text), want, `${JSON.stringify(text)} read as ${JSON.stringify(scopeTokens(text))}`);
+  read('**Touches:** none\n- **Reads:** `src/a.ts`', []);
+  for (const next of ['**Repo:** `web`', '**Off limits:** `src/pool.ts`', '**Branch:** `main`', '**Reads**: src/b.ts', '**Off limits:**\n  - `src/pool.ts`'])
+    read(`**Touches:** \`src/a.ts\`\n- ${next}\n- \`src/z.ts\``, ['src/a.ts']);
+});
+
+T('declaration: a bold item still belongs to a list the label line left open', () => {
+  holds('**Touches:**\n- `src/a.ts`\n- **new:** `src/n.ts`', 'src/a.ts', 'src/n.ts');
+  holds('**Touches:**\n- **new:** `src/n.ts`\n- `src/z.ts`', 'src/n.ts', 'src/z.ts');
+  // the label line stops at a comma or a colon, so it is not finished
+  holds('**Touches:** `src/a.ts`,\n- **new:** `src/n.ts`', 'src/a.ts', 'src/n.ts');
+  holds('**Touches:** files:\n- **new:** `src/n.ts`', 'src/n.ts');
+  // indented under the label, or bold with no colon and so no field at all
+  holds('**Touches:** `src/a.ts`\n  - **new:** `src/n.ts`', 'src/a.ts', 'src/n.ts');
+  holds('**Touches:** `src/a.ts`\n- **src/n.ts** (new)', 'src/a.ts', 'src/n.ts');
+});
+
 T('RED-PROOF declaration: a line that is nothing but a path continues the list, ticked or not', () => {
   // The same line in backticks always did.
   for (const next of ['src/b.ts', '  src/b.ts', '- src/b.ts', '* src/b.ts,\n- lib/c.ts'])

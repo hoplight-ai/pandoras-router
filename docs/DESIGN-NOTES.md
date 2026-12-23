@@ -49,7 +49,7 @@ held. Isolation alone, one worktree per agent, and sorting out collisions at mer
 inferred scope is a guess about intent, and a graph is a guess about reach; both can be wrong in
 the direction that loses work. So the rule is: exclusive paths before dispatch, measurement of the
 same paths at close, and every ambiguity widened. A path the parser cannot read becomes the whole
-repository. A mid-path glob becomes its parent directory. A path that climbs out of the repository
+repository. A mid-path glob (`*`, `?` or braces) becomes its parent directory. A path that climbs out of the repository
 becomes the whole repository. Widening costs a wait; narrowing costs somebody's work, and it is
 never done.
 

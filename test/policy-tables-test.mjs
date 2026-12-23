@@ -1,0 +1,212 @@
+// policy-tables-test.mjs: a policy table is read whole or refused, never read in part.
+//
+// WHY. md-table.mjs refuses a missing marker because "silently reading zero rows out of a policy file
+// is how a router ends up with no policy and no complaint". The same thing happened one row at a
+// time: a row under a stray blank line, a row missing its leading pipe, a second table under the same
+// marker, and every cell past the last column were each dropped with no complaint. In the exclusive
+// table a dropped row is a path nobody holds alone, so two lanes that must serialize both fire. In
+// the build column a dropped cell is half of a pipeline, run as though it were the whole command.
+//
+// The first section is end to end: a workspace from examples/, two briefs that share a directory the
+// policy makes exclusive, and the real `alloc` and `check` run as child processes. The rest reads
+// loadPolicy and readTable directly. Every fixture lives under os.tmpdir() and is removed.
+
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { readTable } from '../src/lib/md-table.mjs';
+import { loadPolicy } from '../src/lib/policy.mjs';
+import { checkWorkspace } from '../src/lib/check.mjs';
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const EXAMPLES = path.join(HERE, '..', 'examples');
+const ROUTER = path.join(HERE, '..', 'src', 'bin', 'router.mjs');
+
+const tests = [];
+const T = (name, fn) => tests.push({ name, fn });
+
+// ---------------------------------------------------------------- fixtures
+
+const example = (name) => fs.readFileSync(path.join(EXAMPLES, name), 'utf8');
+
+/** The example policy with `from` replaced by `to`. A premise failure names the row that moved. */
+function policyText(from, to) {
+  const text = example('POLICY.md');
+  assert.ok(text.includes(from), `premise: examples/POLICY.md still carries ${from}`);
+  return text.replace(from, () => to);
+}
+
+/** A workspace from examples/ with this POLICY.md, handed to `fn` and removed afterwards. */
+function withWorkspace(policy, fn) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pandoras-tables-'));
+  try {
+    const lanes = path.join(root, '_handoffs', '_lanes');
+    fs.mkdirSync(lanes, { recursive: true });
+    for (const f of ['PREFIXES.md', 'CLAIMS.md', 'LANES.md']) fs.copyFileSync(path.join(EXAMPLES, f), path.join(lanes, f));
+    fs.writeFileSync(path.join(lanes, 'POLICY.md'), policy);
+    return fn(root);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+}
+
+const load = (policy) => withWorkspace(policy, (root) => loadPolicy(root));
+const router = (root, ...args) => spawnSync(process.execPath, [ROUTER, ...args], { encoding: 'utf8', env: { ...process.env, PANDORAS_ROOT: root } });
+
+/** Two briefs on `api`, one file each, both inside src/gen. */
+function twoBriefs(root) {
+  for (const [name, file] of [['Api-GENA1-First', 'src/gen/a.ts'], ['Api-GENB1-Second', 'src/gen/b.ts']]) {
+    fs.writeFileSync(path.join(root, '_handoffs', `${name}.md`), `# ${name}\n\n**RUN THIS IN:** \`api\`\n**Touches:** \`${file}\`\n\nWork.\n`);
+  }
+}
+
+/** Every way the same row, `api` holding src/gen alone, was dropped without a word. */
+const EXCLUSIVE = '| `api` | `db/functions` |';
+const DROPPED = {
+  'under a blank line': policyText('| `web` | `package.json` |', '| `web` | `package.json` |\n\n| `api` | `src/gen` |'),
+  'missing its leading pipe': policyText(EXCLUSIVE, `${EXCLUSIVE}\n\`api\` | \`src/gen\` |`),
+  'in a second table with the same marker': `${example('POLICY.md')}\n<!-- table: exclusive -->\n\n| repo | path |\n|---|---|\n| \`api\` | \`src/gen\` |\n`,
+  'as a second path on one row': policyText(EXCLUSIVE, '| `api` | `db/functions` | `src/gen` |'),
+};
+
+// ---------------------------------------------------------------- end to end
+
+T('premise: with the src/gen row written properly, one lane fires and the other is queued', () => {
+  withWorkspace(policyText(EXCLUSIVE, `${EXCLUSIVE}\n| \`api\` | \`src/gen\` |`), (root) => {
+    twoBriefs(root);
+    const r = router(root, 'alloc');
+    assert.match(r.stdout, /CARDS-NOW\t1\b/, r.stdout || r.stderr);
+    assert.equal(router(root, 'check').status, 0);
+  });
+});
+
+for (const [how, policy] of Object.entries(DROPPED)) {
+  T(`RED-PROOF an exclusive row ${how} is never dropped in silence: alloc does not fire both lanes, and check names the table`, () => {
+    withWorkspace(policy, (root) => {
+      twoBriefs(root);
+      const a = router(root, 'alloc');
+      assert.doesNotMatch(a.stdout, /CARDS-NOW\t2\b/, `the row ${how} was dropped, so two lanes fired into one exclusive directory`);
+      const c = router(root, 'check');
+      assert.notEqual(c.status, 0, `check called this workspace OK:\n${c.stdout}`);
+      assert.match(c.stdout, /exclusive/, 'check did not name the table');
+    });
+  });
+}
+
+T('RED-PROOF a misspelled table marker is named by check: the table under it is read by nothing', () => {
+  withWorkspace(policyText('<!-- table: exclusive -->', '<!-- table: exclusives -->'), (root) => {
+    const hit = checkWorkspace(root).problems.find((p) => /exclusives/.test(p.message));
+    assert.ok(hit, 'check said nothing about a table no command reads');
+    assert.match(hit.file, /POLICY\.md$/);
+  });
+  withWorkspace(policyText('<!-- table: exclusive -->', '<!-- table exclusive -->'), (root) => {
+    assert.ok(checkWorkspace(root).problems.some((p) => /table exclusive/.test(p.message)), 'a marker missing its colon was not named');
+  });
+});
+
+T('RED-PROOF a repos table whose build column is misspelled is named by check, because the repo is built with npm instead', () => {
+  withWorkspace(policyText('| url | build |', '| url | builds |'), (root) => {
+    assert.ok(checkWorkspace(root).problems.some((p) => /"builds"/.test(p.message)), 'the declared build command is ignored and check said OK');
+  });
+});
+
+// ---------------------------------------------------------------- the build column
+
+T('RED-PROOF a build value carrying a pipe is refused by name at load, not cut at the pipe and run', () => {
+  for (const [value, what] of [['pnpm build | tee log', 'a bare pipe'], ['`pnpm build \\| tee log`', 'an escaped pipe']]) {
+    const policy = policyText('https://repo-a.example.com | `cargo build --release` |', `https://repo-a.example.com | ${value} |`);
+    let got = null;
+    try { got = load(policy).repos.get('repo-a').build; } catch (e) {
+      assert.match(e.message, /repo-a/, `${what} was refused without naming the row: ${e.message}`);
+      continue;
+    }
+    assert.fail(`${what} loaded, and the close would run ${JSON.stringify(got?.label)}`);
+  }
+});
+
+// ---------------------------------------------------------------- the liveness table
+
+T('RED-PROOF a liveness row with no expect value is refused, not read as "a 200 is enough"', () => {
+  const row = '| `repo-a` | https://repo-a.example.com/health | `build-ok` | `basic:PANDORAS_REPO_A_PROBE_AUTH` | 8000 |';
+  const cases = {
+    'a misspelled expect column': ['| repo | url | expect | auth | timeout |', '| repo | url | expects | auth | timeout |'],
+    'a row that stops after the url': [row, '| `repo-a` | https://repo-a.example.com/health |'],
+    'a blank expect cell': [row, row.replace('`build-ok`', '')],
+  };
+  for (const [what, [from, to]] of Object.entries(cases)) {
+    assert.throws(() => load(policyText(from, to)), /expect/, `${what} loaded, so any page answering 200 grades live yes`);
+  }
+  assert.equal(load(example('POLICY.md')).repos.get('web').liveness.expect, null, '"-" is still how a row asks for a 200 and nothing more');
+});
+
+T('RED-PROOF a liveness timeout longer than a Node timer can hold is refused; it used to fire after 1 ms', () => {
+  assert.throws(() => load(policyText('| 8000 |', '| 9999999999 |')), /timeout "9999999999"/);
+  assert.equal(load(policyText('| 8000 |', '| 2147483647 |')).repos.get('repo-a').liveness.timeoutMs, 2147483647);
+});
+
+// ---------------------------------------------------------------- the repos table
+
+T('RED-PROOF a port that is not a port number is refused; the card used to print "port NaN"', () => {
+  for (const bad of ['abc', '', '0', '99999', '51.5']) {
+    assert.throws(() => load(policyText('| 5173 |', `| ${bad} |`)), /"web" has port/, `port "${bad}" loaded`);
+  }
+  assert.equal(load(example('POLICY.md')).repos.get('docs').port, null, '"-" still means no dev server');
+});
+
+T('RED-PROOF a repos row with no repo name is refused, not skipped', () => {
+  assert.throws(() => load(policyText('| `docs` | 3 |', '|  | 3 |')), /no repo name/);
+  assert.equal(load(policyText('| `docs` | 3 |', '| | | | | | | | | |\n| `docs` | 3 |')).repos.size, 4, 'a wholly blank spacer row still means nothing');
+});
+
+T('RED-PROOF a url with no host, or carrying a username and password, is refused, and the password is not repeated', () => {
+  const inRepos = (url) => policyText('| https://web.example.com | - |', `| ${url} | - |`);
+  const inLiveness = (url) => policyText('| https://web.example.com/ |', `| ${url} |`);
+  for (const at of [inRepos, inLiveness]) {
+    assert.throws(() => load(at('https://')), /must be an absolute http\(s\) URL/, 'a scheme with no host loaded');
+    assert.throws(() => load(at('https://probe:hunter2@web.example.com')), (e) => {
+      assert.match(e.message, /username or password/);
+      assert.doesNotMatch(e.message, /hunter2/, 'the refusal printed the password');
+      return true;
+    }, 'a url carrying a password loaded, and cards and verdicts print the url');
+  }
+});
+
+T('RED-PROOF a trap column that is misspelled is refused; the card used to print "TRAP undefined"', () => {
+  assert.throws(() => load(policyText('| repo | trap |', '| repo | traps |')), /no trap/);
+});
+
+// ---------------------------------------------------------------- the reader
+
+T('readTable: an escaped pipe is a pipe in the cell, and a blank trailing cell is not an extra one', () => {
+  const rows = readTable('<!-- table: t -->\n\n| a | b |\n|---|---|\n| one \\| two | three |\n| four | five | |\n', 't');
+  assert.deepEqual(rows.map((r) => [r.a, r.b]), [['one | two', 'three'], ['four', 'five']]);
+});
+
+T('readTable: prose, a heading or another marked table may follow a table with or without a blank line', () => {
+  const t = (after) => readTable(`<!-- table: t -->\n\n| a |\n|---|\n| 1 |\n${after}`, 't').length;
+  assert.equal(t('\nSome prose.\n\n| x | y |\n|---|---|\n| 1 | 2 |\n'), 1, 'an unmarked table of its own is not a stray row');
+  assert.equal(t('## Heading\n'), 1);
+  assert.equal(t('\n<!-- table: u -->\n\n| a |\n|---|\n| 1 |\n'), 1);
+});
+
+T('RED-PROOF readTable: one column named twice is refused, because the second would replace the first', () => {
+  assert.throws(() => readTable('<!-- table: t -->\n\n| repo | path | path |\n|---|---|---|\n| a | b | c |\n', 't'), /"path"/);
+});
+
+// ---------------------------------------------------------------- run
+
+let pass = 0;
+const fails = [];
+for (const t of tests) {
+  try { t.fn(); pass++; } catch (e) { fails.push({ name: t.name, message: e.message }); }
+}
+for (const f of fails) console.log(`FAIL  ${f.name}\n      ${String(f.message).split('\n')[0]}`);
+console.log('');
+console.log(`POLICY TABLES ASSERTIONS  ${pass}/${tests.length} pass, ${fails.length} fail`);
+console.log(`  ${tests.filter((t) => t.name.startsWith('RED-PROOF')).length} of them are RED-PROOF: each asserts that something wrong in the file is named, so reading past it again turns them red.`);
+if (fails.length) {
+  throw new Error(`policy-tables-test.mjs: ${fails.length}/${tests.length} assertion(s) failed — see FAIL lines above.`);
+}

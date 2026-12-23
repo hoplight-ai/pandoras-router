@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // @ts-check
 // ══════════════════════════════════════════════════════════════════════════════════════════════
-// LIVE. Wired in .claude/settings.json as a PreToolUse matcher on `Read`.
+// A PreToolUse hook for the `Read` tool. Nothing here runs until a settings file wires it in; the
+// README's "Switching the three guards on" has the block to copy.
 //
 // WHAT IT DOES: refuses a whole-file Read of a LARGE file and tells the caller to name a range or
 // grep first. It never truncates anything. The caller can still have every byte it asks for; it

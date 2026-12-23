@@ -6,8 +6,9 @@
 // LOG:            guard-log.jsonl beside this file, one line per refusal, never on a pass.
 //                 (The log is generated at runtime and is not part of the repository.)
 // RUNTIME:        Node built-ins only. No bash, no python3, no dependencies. It was a Bash script
-//                 that piped its input through inline Python; the verdicts are unchanged and the
-//                 assertion suite in test/guards-test.mjs feeds both the same inputs.
+//                 that piped its input through inline Python, and refuses paths that script let past
+//                 (a link to the bridge, a relative path). The assertion suites are test/guards-test.mjs
+//                 and test/hooks-unlock-paths-test.mjs.
 // ──────────────────────────────────────────────────────────────────────────────────────────────
 // Refuses a Write that would land on top of an existing report on the handoff bridge.
 //
@@ -24,9 +25,10 @@
 // backstop for every path that does not go through it.
 //
 // WHAT IT GUARDS. Write (whole-file replace) to an existing .md at the ROOT of _handoffs/. That is
-// where reports and briefs live and where the collision happened. The path is normalised first, so
-// `_handoffs/./x.md` and `_handoffs/_lanes/../x.md` are the same file as `_handoffs/x.md`, and the
-// extension is matched in any case, because on a case-insensitive disk `x.MD` lands on `x.md`.
+// where reports and briefs live and where the collision happened. The path is resolved first, so
+// `_handoffs/./x.md`, `_handoffs/_lanes/../x.md` and a link that leads there are the same file as
+// `_handoffs/x.md`, and the extension is matched in any case, because on a case-insensitive disk
+// `x.MD` lands on `x.md`.
 // The hook reads only the file path; the matcher in the settings file is what scopes it to Write.
 //
 // WHAT IT DELIBERATELY DOES NOT GUARD, so it stays worth having:
@@ -90,20 +92,17 @@ if (!input || typeof input !== 'object' || Array.isArray(input)) {
 
 const SESSION = str(input.session_id);
 const TI = (input.tool_input && typeof input.tool_input === 'object') ? input.tool_input : {};
-let FILE = str(TI.file_path);
-if (!FILE) process.exit(0);
-// Normalise `.` and `..` segments so the directory test below sees the real parent.
-FILE = path.normalize(FILE);
-if (!FILE) process.exit(0);
-if (!isFile(FILE)) process.exit(0);
-
-const DIR = path.dirname(FILE);
-const BASE = path.basename(FILE);
-
-// The shell matched `*/_handoffs`; a directory NAMED _handoffs is the same test, and it also holds
-// for a relative path (`_handoffs/x.md`), which the glob let past. Refuses more, never less.
-if (path.basename(DIR) !== '_handoffs') process.exit(0);
-if (!/\.md$/i.test(BASE)) process.exit(0);
+const NAMED = str(TI.file_path);
+if (!NAMED) process.exit(0);
+// Resolve `.` and `..` segments, and a relative path against the directory the harness says the call
+// runs in, so the test below sees the real parent.
+const TYPED = path.resolve(str(input.cwd), NAMED);
+if (!isFile(TYPED)) process.exit(0);
+// The path as typed, and the file it lands on. A link to the bridge, or its name in another case on a
+// disk that ignores case, reaches the same report; `.native` is the form that answers with the name
+// on disk. Both are judged, because a bridge may itself be a link to a directory of another name.
+let ONDISK = TYPED;
+try { ONDISK = fs.realpathSync.native(TYPED); } catch { /* the typed path still stands */ }
 
 // The bridge's own furniture is edited in place by design and is not a lane's report. The variable
 // is split on whitespace the way the shell's word splitting did; unset or empty means the default.
@@ -111,7 +110,12 @@ const furnitureEnv = process.env.PANDORAS_BRIDGE_FURNITURE;
 const FURNITURE = (furnitureEnv === undefined || furnitureEnv === '')
   ? ['README.md', '_STANDING_ORDERS.md']
   : furnitureEnv.split(/\s+/).filter(Boolean);
-if (FURNITURE.includes(BASE)) process.exit(0);
+// The shell matched `*/_handoffs`; a directory NAMED _handoffs is the same test.
+const FILE = [TYPED, ONDISK].find((f) => path.basename(path.dirname(f)) === '_handoffs'
+  && /\.md$/i.test(f) && !FURNITURE.includes(path.basename(f)));
+if (!FILE) process.exit(0);
+const DIR = path.dirname(FILE);
+const BASE = path.basename(FILE);
 
 const STEM = BASE.replace(/\.md$/i, '');
 let n = 2;

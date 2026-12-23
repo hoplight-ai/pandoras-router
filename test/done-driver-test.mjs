@@ -725,12 +725,12 @@ T('merged: the reflog is read by what git wrote in it, not by words a commit sub
 });
 
 T('merged: a move of the branch the reflog does not explain is a skip on main\'s own line, never a pass', () => {
-  withLane((w) => {
+  for (const sub of ['sub', 'not-main']) withLane((w) => {
     laneWork(w, 'app/own.txt');
-    g(w.tree, ['checkout', '-q', '-b', 'sub']);
+    g(w.tree, ['checkout', '-q', '-b', sub]);
     laneWork(w);
     g(w.tree, ['checkout', '-q', BRANCH]);
-    g(w.tree, ['merge', '-q', '--ff-only', 'sub']);
+    g(w.tree, ['merge', '-q', '--ff-only', sub]);
     g(w.repo, ['merge', '-q', '--ff-only', BRANCH]);
     w.neighbour('app/one.txt', 'one, as main had it\n');
     w.report();

@@ -102,8 +102,10 @@ try {
   refuse(`the patch does not apply to what git has recorded, nothing was written.\n${said(e)}`);
 }
 const GONE = '000000';
-const notFiles = changed.filter((c) => c.now !== GONE && !c.now.startsWith('100'));
-if (notFiles.length) refuse(`this patch writes a symlink or a submodule, which is not a file to replace by rename. Use \`git apply\`. Nothing was written.\n${notFiles.map((c) => c.file).join('\n')}`);
+const SUBMODULE = '160000';
+// A submodule is a directory on disk, so taking one away is refused here too, before anything is written.
+const notFiles = changed.filter((c) => c.was === SUBMODULE || (c.now !== GONE && !c.now.startsWith('100')));
+if (notFiles.length) refuse(`this patch writes a symlink, or adds or removes a submodule, which is not a file to replace by rename. Use \`git apply\`. Nothing was written.\n${notFiles.map((c) => c.file).join('\n')}`);
 
 // Untracked files (`??`) are not a reason to refuse: this tool and its patch are themselves untracked
 // until the commit that follows. Nor is a modified tracked file the patch does not touch — a change
@@ -159,7 +161,14 @@ if (!result.ok) {
 }
 for (const r of result.replaced) console.log(`replaced by rename: ${r.file} (${r.bytes} bytes, mode ${r.mode.toString(8)})`);
 // Deletions last: until here every file the old code needs is still on disk.
-const gone = changed.filter((c) => c.now === GONE);
+// On a disk that ignores case, the old name of a `readme.md` -> `README.md` rename still opens the file just
+// written. Every written file is a fresh one renamed into place, so the same file id means the same file.
+const fileId = (f) => { try { const s = fs.lstatSync(abs(f), { bigint: true }); return s.ino ? `${s.dev}:${s.ino}` : null; } catch { return null; } };
+const written = new Set(result.replaced.map((r) => fileId(r.file)));
+const gone = changed.filter((c) => c.now === GONE).filter((c) => {
+  const id = fileId(c.file);
+  return id === null || !written.has(id);
+});
 for (const c of gone) {
   fs.rmSync(abs(c.file), { force: true });
   console.log(`removed: ${c.file}`);

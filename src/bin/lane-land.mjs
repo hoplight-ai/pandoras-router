@@ -20,7 +20,8 @@
 //   - THE BRANCH IS NEVER MOVED. No fast-forward after the merge, ever. The branch tip is the record.
 //   - THE MERGE AND ITS RECORD ARE ONE STEP, taken under the state lock. Two dispatchers landing one
 //     lane at the same moment get one merge, one LAND row and one refusal; and a landing that cannot
-//     reach the ledger refuses before it merges, never after.
+//     take the lock refuses before it merges. If a merge hook outlasts the lock, the merge stands
+//     without its row, and what is printed is the --record command that writes it.
 //   - Refusals, not prompts: branchless lane, checkout not on main, dirty main, already contained,
 //     does not contain origin/main (fresh-base rule). Each refusal says what to do.
 //
@@ -37,6 +38,7 @@ import { loadPrefixes, classify } from '../lib/prefixes.mjs';
 import { briefMatchesLane, isBranchless } from '../lib/close.mjs';
 import { landMessage, landRefusal, recordRefusal, argRefusal, commandPath } from '../lib/land.mjs';
 import { withLock } from '../lib/lock.mjs';
+import { shellActive, typed } from '../lib/claims.mjs';
 
 // THE WORKSPACE ROOT is the directory holding `_handoffs/` and your repos. It is NEVER the
 // package's own install location, so it comes from $PANDORAS_ROOT or the current directory.
@@ -92,18 +94,25 @@ function main() {
   // the branch's name would be landed in its place.
   const tip = git(repoDir, ['rev-parse', '--verify', '--quiet', `refs/heads/${rec.branch}`]);
   const at = commandPath(repoDir);
+  if (shellActive(path.relative(process.cwd(), repoDir))) console.log(`the repository is at ${repoDir}; its path holds a character quotes do not make safe, so the commands below leave it out`);
 
   // --record: the merge already happened by hand. Verify the sha is a merge on main that contains the
   // branch tip, then write the ledger link. Nothing else is touched.
   if (recordSha) {
     const [merge = recordSha, ...parents] = (git(repoDir, ['rev-list', '--parents', '-n1', recordSha, '--']) ?? '').trim().split(/\s+/).filter(Boolean);
     withLock(ROOT, () => {
+      // Full ref names, for the reason given at `tip`. A lane merged on the host is on main once it has
+      // been fetched, whether or not anybody has pulled it into the local branch yet.
+      const onLocalMain = inside(merge, 'refs/heads/main');
+      const recordedBy = readLanes(ROOT).filter((r) => r.land?.merge === merge).map((r) => r.lane);
       const refusal = recordRefusal({
         merge, lane, branch: rec.branch, parentCount: parents.length,
-        onMain: inside(merge, 'main'),
-        recorded: readLanes(ROOT).find((r) => r.lane === lane)?.land?.merge === merge,
+        onMain: onLocalMain || inside(merge, 'refs/remotes/origin/main'),
+        recorded: recordedBy.includes(lane),
+        recordedFor: recordedBy.find((l) => l !== lane) ?? null,
         branchTip: tip,
         tipMergedIn: Boolean(tip) && parents.slice(1).some((p) => inside(tip, p)),
+        tipAhead: Boolean(tip) && parents.slice(1).some((p) => inside(p, tip)),
         tipBefore: Boolean(tip) && parents.length > 0 && inside(tip, parents[0]),
       });
       if (!refusal.ok) {
@@ -115,6 +124,7 @@ function main() {
       console.log(dry
         ? `LAND record that would be written (dry run, nothing recorded):\n  ${fields.join(' | ')}`
         : `LAND record written (by hand, --record):\n  ${append(ROOT, fields)}`);
+      if (!onLocalMain) console.log(`  local main does not carry ${merge.slice(0, 12)} yet, only origin/main does. Pull before reverting it.`);
     });
     console.log(`  revert:  git -C ${at} revert -m 1 ${merge.slice(0, 12)}`);
     return;
@@ -193,7 +203,15 @@ function main() {
       process.exit(1);
     }
     const sha = headSha(repoDir);
-    return { mergeSha: sha, line: append(ROOT, ['LAND', lane, rec.repo, rec.branch, tip, sha, brief ?? '-', report ?? '-', new Date().toISOString()]) };
+    try {
+      return { mergeSha: sha, line: append(ROOT, ['LAND', lane, rec.repo, rec.branch, tip, sha, brief ?? '-', report ?? '-', new Date().toISOString()]) };
+    } catch (e) {
+      // Git runs the repository's own merge hooks with no time limit, so the lock can be gone by now
+      // (lib/lock.mjs) and the write is refused. The merge is not undone, and running this again would
+      // only be refused, so say what stands and how to finish it.
+      console.error(`\n  MERGED, NOT RECORDED. ${rec.repo}'s main carries this lane as ${sha.slice(0, 12)}, and the LAND record could not be written:\n    ${String(e?.message ?? e).split('\n')[0]}\n  Nothing was pushed. Do not land it again; write the record for the merge that is there:\n    pandoras-router land ${typed(lane)} --record ${sha}`);
+      process.exit(1);
+    }
   });
   console.log(`\n  merged as ${mergeSha.slice(0, 12)} (merge commit; the branch ${rec.branch} was NOT moved and still points at ${tip.slice(0, 8)})`);
   console.log(`  LAND record written:\n    ${line}`);

@@ -33,6 +33,7 @@ import { git, repoDirFor, isRepo, branchOf, dirtyCount } from '../lib/gitread.mj
 import { planRevert, repoStateRefusal, mergeShapeRefusal, revertArgs } from '../lib/revert.mjs';
 import { argRefusal, commandPath } from '../lib/land.mjs';
 import { withLock } from '../lib/lock.mjs';
+import { cellText, shellActive } from '../lib/claims.mjs';
 
 /**
  * The whole command, run under the state lock: the revert and its REVERT record are one step, so a
@@ -81,6 +82,7 @@ function revertLane({ root, lane, dryRun, who, spawnSync }) {
 
   const args = revertArgs(plan.merge);
   const at = commandPath(repoDir);
+  if (shellActive(path.relative(process.cwd(), repoDir))) console.log(`the repository is at ${repoDir}; its path holds a character quotes do not make safe, so the commands below leave it out`);
   console.log(`revert — lane ${plan.lane}   (${plan.repo}, reversing merge ${plan.merge.slice(0, 12)})`);
   console.log(`  brief    ${plan.brief ?? '(none recorded)'}`);
   console.log(`  report   ${plan.report ?? '(none recorded)'}`);
@@ -108,7 +110,18 @@ function revertLane({ root, lane, dryRun, who, spawnSync }) {
   }
 
   const revertCommit = git(repoDir, ['rev-parse', 'HEAD']);
-  const line = recordRevert(root, { lane: plan.lane, repo: plan.repo, merge: plan.merge, revertCommit, who });
+  let line;
+  try {
+    line = recordRevert(root, { lane: plan.lane, repo: plan.repo, merge: plan.merge, revertCommit, who });
+  } catch (e) {
+    // Git runs the repository's own commit hooks with no time limit, so the lock can be gone by now
+    // (lib/lock.mjs) and the write is refused. The revert is on main all the same, and a second one would
+    // find nothing left to reverse, so say what stands and what the ledger is missing.
+    const row = ['REVERT', plan.lane, plan.repo, plan.merge, revertCommit, who, new Date().toISOString()].map(cellText).join(' | ');
+    const why = /** @type {Error & {code?: string}} */ (new Error(`\n  REVERTED, NOT RECORDED. ${plan.repo}'s main carries ${revertCommit}, which undoes lane ${plan.lane}, and the REVERT record could not be written:\n    ${String(/** @type {any} */ (e)?.message ?? e).split('\n')[0]}\n  Nothing was pushed. Do not revert it again. Until this line is at the end of _handoffs/_lanes/LANES.md, the ledger still says the lane is on main; add it once no other router command is running:\n    ${row}`));
+    why.code = 'REVERT_NOT_RECORDED';
+    throw why;
+  }
   console.log(`\n  reverted as ${String(revertCommit).slice(0, 12)}`);
   console.log(`  REVERT record written:\n    ${line}`);
   if (git(repoDir, ['remote', 'get-url', 'origin']) === null) {
@@ -116,6 +129,13 @@ function revertLane({ root, lane, dryRun, who, spawnSync }) {
   } else {
     console.log(`  not pushed; the revert is one commit on local main. next: git -C ${at} push origin main:refs/heads/revert-${plan.lane}`);
     console.log(`  then open a pull request from revert-${plan.lane} against main. The lane's own branch does not carry the revert.`);
+    // That push sends local main, so whatever else is waiting on it goes along. As of the last fetch.
+    const origin = 'refs/remotes/origin/main';
+    const waiting = Number(git(repoDir, ['rev-list', '--count', `${origin}..${before}`]) ?? 0);
+    if (waiting > 0) {
+      console.log(`  NOTE: that push also sends ${waiting} other commit${waiting === 1 ? '' : 's'} on local main that origin/main does not have: git -C ${at} log --oneline origin/main..${String(before).slice(0, 12)}`);
+      if (git(repoDir, ['merge-base', '--is-ancestor', plan.merge, origin]) === null) console.log('  The landing is one of them: it was never pushed, so there is nothing on the remote to undo.');
+    }
   }
   return { ok: true, why: null, plan, dryRun: false, revertCommit };
 }
@@ -143,5 +163,5 @@ function main() {
 // a plain comparison made this file do nothing, and exit 0, when it was run through a linked directory.
 if (process.argv[1] && fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url))) {
   // A LOCK_HELD refusal names the live holder; print that, not a stack that buries it.
-  try { main(); } catch (e) { console.error(e?.code === 'LOCK_HELD' ? e.message : String(e?.stack ?? e)); process.exit(1); }
+  try { main(); } catch (e) { console.error(['LOCK_HELD', 'REVERT_NOT_RECORDED'].includes(e?.code) ? e.message : String(e?.stack ?? e)); process.exit(1); }
 }

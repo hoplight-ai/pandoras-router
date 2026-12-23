@@ -16,6 +16,7 @@
 // undoing a lane is one command: `git revert -m 1 <merge>`.
 
 import path from 'node:path';
+import { typed } from './claims.mjs';
 
 /**
  * Merge commits are usually exempt from a commit-label convention, on the grounds that git writes
@@ -28,14 +29,14 @@ const short = (sha) => String(sha ?? '').slice(0, 8);
 /**
  * A directory as it belongs in a printed command: relative to where the reader is standing, because
  * with $PANDORAS_ROOT set that need not be the workspace root, and quoted when it holds a character a
- * shell would split on. Git takes forward slashes on every OS.
+ * shell would split on. A path that quotes do not make safe is left out of the command (see `typed`),
+ * and the caller prints it beside. Git takes forward slashes on every OS.
  *
  * @param {string} dir   absolute
  * @param {string} [cwd]
  */
 export function commandPath(dir, cwd = process.cwd()) {
-  const p = (path.relative(cwd, dir) || '.').split(path.sep).join('/');
-  return /^[\w@%+=:,./-]+$/.test(p) ? p : `"${p}"`;
+  return typed((path.relative(cwd, dir) || '.').split(path.sep).join('/'));
 }
 
 /**
@@ -100,21 +101,27 @@ export function landMessage({ repo, lane, brief = null, report = null, branch, t
 /**
  * `--record` links a lane to a merge somebody made by hand, and `revert` later reverses whatever that
  * link names. So the merge has to be the one that put THIS lane on main: on main, not already
- * recorded for the lane, with the branch tip inside what was merged in and not in main before it. A
- * branch that is gone cannot be measured, and the caller says so instead (`branchTip` null).
+ * recorded for this lane or for another, with the branch tip inside what was merged in and not in main
+ * before it. A branch that is gone cannot be measured, and the caller says so instead (`branchTip`
+ * null). `tipAhead`: the merge took in a commit this branch builds on, so the branch may only have
+ * grown since. `recordedFor`: another lane whose LAND record already names this merge.
  *
- * @param {{merge:string, lane:string, branch:string, parentCount:number, onMain:boolean, recorded:boolean, branchTip:string|null, tipMergedIn:boolean, tipBefore:boolean}} p
+ * @param {{merge:string, lane:string, branch:string, parentCount:number, onMain:boolean, recorded:boolean, recordedFor?:string|null, branchTip:string|null, tipMergedIn:boolean, tipBefore:boolean, tipAhead?:boolean}} p
  * @returns {{ok:boolean, why:string|null}}
  */
-export function recordRefusal({ merge, lane, branch, parentCount, onMain, recorded, branchTip, tipMergedIn, tipBefore }) {
+export function recordRefusal({ merge, lane, branch, parentCount, onMain, recorded, recordedFor = null, branchTip, tipMergedIn, tipBefore, tipAhead = false }) {
   if (parentCount < 2)
     return { ok: false, why: `${merge} is not a merge commit (${Math.max(0, parentCount)} parent(s)). A LAND record points at the ONE merge that landed the lane; a fast-forward has no such commit and the ledger must not pretend it does.` };
   if (!onMain)
     return { ok: false, why: `${merge} is not on main, so it landed nothing there. Name the merge commit main actually carries.` };
   if (recorded)
     return { ok: false, why: `lane "${lane}" already has a LAND record for ${short(merge)}. A second one would leave \`revert\` unable to say which to reverse.` };
+  if (branchTip && tipAhead && !tipMergedIn && !tipBefore && !recordedFor)
+    return { ok: false, why: `${short(merge)} does not contain ${branch} as it stands now (${short(branchTip)}). If the branch gained commits after that merge, they are not on main and this record would hide that: land the rest with \`pandoras-router land ${typed(lane)}\`, which records its own merge, and know that \`revert\` will then undo that second merge only. If ${short(merge)} landed something else, find the right one with: git log --merges --first-parent main` };
   if (branchTip && !(tipMergedIn && !tipBefore))
     return { ok: false, why: `${short(merge)} is not the merge that landed ${branch}: ${tipBefore ? 'main already held the branch before it' : `it does not contain the branch tip ${short(branchTip)}`}. Recording it would make \`revert ${lane}\` undo somebody else's work. Find the right one with: git log --merges --first-parent main` };
+  if (recordedFor)
+    return { ok: false, why: `${short(merge)} is already recorded as the merge that landed lane "${recordedFor}". A second lane pointing at it would make \`revert ${typed(lane)}\` undo ${recordedFor}. Find this lane's own with: git log --merges --first-parent main` };
   return { ok: true, why: null };
 }
 

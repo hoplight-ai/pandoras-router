@@ -299,6 +299,21 @@ T('RED-PROOF L8: with its own branch deleted, a lane still cannot record the mer
   assert.match(r.out, /REFUSED: .*ceiling1/);
   assert.equal(w.rows('LAND').length, 1);
 }));
+T('RED-PROOF L8: nor the earlier of two merges that landed another lane', () => workspace((w) => {
+  w.lane('ceiling1');
+  w.lane('pool2');
+  assert.equal(w.run(['land', 'ceiling1']).status, 0);
+  const first = w.head();
+  git(w.web, 'checkout', '-q', 'ceiling1-work');
+  git(w.web, 'merge', '-q', '--ff-only', 'main');
+  git(w.web, 'commit', '-q', '--allow-empty', '-m', 'one more');
+  git(w.web, 'checkout', '-q', 'main');
+  assert.equal(w.run(['land', 'ceiling1']).status, 0);
+  git(w.web, 'branch', '-q', '-D', 'pool2-work');
+  const r = w.run(['land', 'pool2', '--record', first]);
+  assert.equal(r.status, 2, r.out);
+  assert.equal(w.rows('LAND').length, 2);
+}));
 T('RED-PROOF L8: a branch that gained commits after its hand merge is told so, not that the merge is somebody else\'s', () => workspace((w) => {
   w.lane('ceiling1');
   git(w.web, 'merge', '-q', '--no-ff', '-m', 'by hand', 'ceiling1-work');

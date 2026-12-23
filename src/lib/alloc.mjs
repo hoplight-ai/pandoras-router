@@ -11,7 +11,7 @@
 // fine" — it means the lane serializes. Over-reporting overlap costs a wait; under-reporting it
 // costs somebody's work.
 
-import { WHOLE_REPO, normalizeScope, scopesIntersect, applyExclusive } from './scope.mjs';
+import { WHOLE_REPO, normalizeScope, pathsIntersect, scopesIntersect, applyExclusive } from './scope.mjs';
 import { activeWriters } from './claims.mjs';
 import { ROOT_LABEL, notBeforeVerdict, modelIdFor, compareBriefOrder, orderRuleOf, refiresAfterClose, isExternalLane, EXTERNAL_LABEL } from './briefs.mjs';
 import { ROOT_KEY } from './root.mjs';
@@ -364,9 +364,20 @@ export function allocate({ briefs, policy, claims, repoState = new Map(), existi
 /** Where two scopes meet, for a reason line: the first three pairs, one name when both sides agree. */
 const overlapAt = (x) => x.pairs.slice(0, 3).map(([p, q]) => (p === q ? p : `${p} ~ ${q}`)).join(', ');
 
-/** A repo's scope as paths from the workspace root, where a root lane and a repo lane can be compared. */
-const seenFromRoot = (repo, scope) =>
-  repo === ROOT_KEY ? scope.filter((p) => p !== WHOLE_REPO) : scope.map((p) => (p === WHOLE_REPO ? repo : `${repo}/${p}`));
+/**
+ * A repo's scope as paths from the workspace root, where a root lane and a repo lane can be compared.
+ * A web lane's `web/core.py` was read as `core.py`, and may have meant web's own folder `web`, so a root
+ * path that repeats its first segment (`web/web/core.py`) is held with the repeat and without it.
+ */
+const seenFromRoot = (repo, scope) => {
+  if (repo !== ROOT_KEY) return scope.map((p) => (p === WHOLE_REPO ? repo : `${repo}/${p}`));
+  return scope.filter((p) => p !== WHOLE_REPO).flatMap((p) => {
+    const segs = p.split('/');
+    let same = 0;
+    while (same + 1 < segs.length && pathsIntersect(segs[0], segs[same + 1])) same++;
+    return Array.from({ length: same + 1 }, (_, i) => segs.slice(i).join('/'));
+  });
+};
 
 /**
  * Name the undeclared scope AT THE POINT OF BLOCKAGE, when it is the reason.

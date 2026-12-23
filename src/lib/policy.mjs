@@ -7,7 +7,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { readTable } from './md-table.mjs';
+import { hasTable, readTable } from './md-table.mjs';
 import { setModels } from './briefs.mjs';
 import { parseVerifyHeader } from './liveness.mjs';
 import { MAX_TIMER_MS } from './build.mjs';
@@ -53,7 +53,7 @@ export function loadPolicy(root) {
 
   // SEATS (optional). Absent means "any seat name is allowed"; present means the dispatch column is
   // validated against exactly these names.
-  if (/<!--\s*table:\s*seats\s*-->/i.test(text)) {
+  if (hasTable(text, 'seats')) {
     setSeats(readTable(text, 'seats').map((s) => s.seat));
   } else {
     setSeats([]);
@@ -96,6 +96,7 @@ export function loadPolicy(root) {
     const url = String(r.url ?? '').trim();
     if (url !== '-') checkUrl(url, `repo "${r.repo}"`);
 
+    if (r.port === undefined) throw new Error('policy: the repos table has no "port" column; add it, with `-` for a repo that has no dev server');
     const port = r.port === '-' ? null : Number(r.port);
     if (port !== null && (!Number.isInteger(port) || port < 1 || port > 65535))
       throw new Error(`policy: repo "${r.repo}" has port "${r.port}"; must be a whole number from 1 to 65535, or - for no dev server`);
@@ -127,7 +128,7 @@ export function loadPolicy(root) {
   //
   // `self` = served verbatim at its own path under the site root. `none` = not served, and renders
   // into no page. Nothing else parses, because a third value would be a guess about a surface.
-  if (/<!--\s*table:\s*surfaces\s*-->/i.test(text)) {
+  if (hasTable(text, 'surfaces')) {
     for (const s of readTable(text, 'surfaces')) {
       const rec = repos.get(s.repo);
       if (!rec) throw new Error(`policy: surfaces table names "${s.repo}", which is not in the repos table`);
@@ -152,7 +153,7 @@ export function loadPolicy(root) {
   //
   // A repo with no row here is UNCONFIGURED, and the gate SKIPS it and says so. A skip is not a
   // pass, and the gate prints the difference.
-  if (/<!--\s*table:\s*liveness\s*-->/i.test(text)) {
+  if (hasTable(text, 'liveness')) {
     for (const l of readTable(text, 'liveness')) {
       const rec = repos.get(l.repo);
       if (!rec) throw new Error(`policy: liveness table names "${l.repo}", which is not in the repos table`);
@@ -166,19 +167,22 @@ export function loadPolicy(root) {
   // allocator widens its scope for comparison, so the existing intersection logic serializes it
   // both ways. The table is OPTIONAL (absence means no repo has exclusive paths), but a marker that
   // is present with a broken table is still an error — silence and malformation are not the same.
-  if (/<!--\s*table:\s*exclusive\s*-->/i.test(text)) {
+  if (hasTable(text, 'exclusive')) {
     for (const e of readTable(text, 'exclusive')) {
       const rec = repos.get(e.repo);
       if (!rec) throw new Error(`policy: exclusive table names "${e.repo}", which is not in the repos table`);
       if (!e.path) throw new Error(`policy: exclusive table has a row for "${e.repo}" with no path`);
       // Two paths in one cell would be read as one path that matches nothing, and neither would be held.
-      if (/`|,\s/.test(e.path)) throw new Error(`policy: exclusive table has a row for "${e.repo}" with path "${e.path}"; write one path per row`);
+      // A space alone does not make two: `docs/Meeting notes.md` is one file. Two words that each have
+      // a slash are read as two paths, and a folder with a space in its name is held by naming its parent.
+      if (/[`,;<]/.test(e.path) || e.path.split(/\s+/).filter((w) => w.includes('/')).length > 1)
+        throw new Error(`policy: exclusive table has a row for "${e.repo}" with path "${e.path}"; write one path per row (for one path with a space in a folder name, name the folder above it)`);
       rec.exclusive.push(e.path);
     }
   }
 
   // TRAPS (optional). Free-text warnings printed on the lane card for a repo.
-  if (/<!--\s*table:\s*traps\s*-->/i.test(text)) {
+  if (hasTable(text, 'traps')) {
     for (const t of readTable(text, 'traps')) {
       const rec = repos.get(t.repo);
       if (!rec) throw new Error(`policy: traps table names "${t.repo}", which is not in the repos table`);
@@ -188,7 +192,7 @@ export function loadPolicy(root) {
   }
 
   // OWNERSHIP (optional). Overrides the dispatch column for a repo temporarily lent to another seat.
-  if (/<!--\s*table:\s*ownership\s*-->/i.test(text)) {
+  if (hasTable(text, 'ownership')) {
     for (const o of readTable(text, 'ownership')) {
       const rec = repos.get(o.repo);
       if (!rec) throw new Error(`policy: ownership table names "${o.repo}", which is not in the repos table`);
@@ -204,7 +208,7 @@ export function loadPolicy(root) {
   // name down here. A repo present gets exactly the named keys; see copyEnvFile in
   // bin/lane-open.mjs for the disk half and what happens to a listed key the source file lacks.
   // `keys` is a space-separated list read straight off the row.
-  if (/<!--\s*table:\s*env\s*-->/i.test(text)) {
+  if (hasTable(text, 'env')) {
     for (const e of readTable(text, 'env')) {
       const rec = repos.get(e.repo);
       if (!rec) throw new Error(`policy: env table names "${e.repo}", which is not in the repos table`);
@@ -229,7 +233,7 @@ export function loadPolicy(root) {
  */
 export function parseModels(text) {
   const out = new Map();
-  if (!/<!--\s*table:\s*models\s*-->/i.test(String(text ?? ''))) return out;
+  if (!hasTable(String(text ?? ''), 'models')) return out;
   for (const m of readTable(text, 'models')) {
     const name = String(m.name ?? '').trim().toLowerCase();
     const id = String(m.id ?? '').trim();
@@ -240,8 +244,8 @@ export function parseModels(text) {
   return out;
 }
 
-/** A url safe to print: a username and password never reach a message. */
-const printableUrl = (url) => String(url ?? '').replace(/\/\/.*@/, '//<credentials>@');
+/** A url safe to print: a username and password never reach a message, whether or not it has a scheme. */
+const printableUrl = (url) => String(url ?? '').replace(/^([a-z][a-z0-9+.-]*:\/\/)?.*@/is, '$1<credentials>@');
 
 /**
  * A url the router will GET or print. Refused: anything that is not absolute http(s) with a host, and

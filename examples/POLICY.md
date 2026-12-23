@@ -4,8 +4,9 @@
 >
 > Machine-read by `src/lib/policy.mjs`. Every table is found by the HTML comment marker above it,
 > never by its heading, so you can rewrite all the prose you like and the columns keep parsing.
-> A table is read whole or refused: a row cut off by a blank line, a row with more cells than
-> columns, and a marker used twice each refuse to load. Write a literal pipe in a cell as `\|`.
+> A table is read whole or refused: a row cut off from its table by a blank line, a comment or a
+> sentence, a row with more cells than columns, and a marker used twice each refuse to load. Write a
+> literal pipe in a cell as `\|`, and put a marker you only mention in backticks.
 >
 > **A repo that is not in the `repos` table routes nothing.** The allocator refuses to card it and
 > says so by name. Guessing a deploy style or a verification method is how a lane ships a change

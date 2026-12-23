@@ -215,9 +215,17 @@ async function gateGreen({ checkoutDir, run, repoDir, gitRepo, rec, rp, tip, BAS
     }
   }
   let pkg = null;
-  try { pkg = JSON.parse(fs.readFileSync(path.join(checkoutDir, 'package.json'), 'utf8')); } catch { pkg = null; }
+  // npm drops a byte-order mark before it parses, so a file that starts with one is a file it builds.
+  try { pkg = JSON.parse(fs.readFileSync(path.join(checkoutDir, 'package.json'), 'utf8').replace(/^\uFEFF/, '')); } catch { pkg = null; }
   const plan = buildPlan({ checkout: checkoutDir, pkg, nodeModules: fs.existsSync(path.join(checkoutDir, 'node_modules')), build: rp?.build ?? null, env: process.env });
   const label = plan.label;
+  // NOT IN THE CHECKOUT IS NOT "NOT IN THE BRANCH". A package.json deleted from the worktree, or turned
+  // into a directory or a link to nothing, looks to the plan like a repository that never had one.
+  if (plan.verdict === 'n/a' && !pkg && gitRepo) {
+    const [dir, ref] = isBranchless(rec.branch) || !tip ? [checkoutDir, 'HEAD'] : [repoDir, tip];
+    if (git(dir, ['cat-file', '-e', `${ref}:package.json`]) !== null)
+      return { value: 'skip', note: `SKIP: git tracks a package.json at ${ref.slice(0, 8)}, and ${checkoutDir} has no such file to read, so whether it builds was not measured. Restore the file and close again. A skip is not a pass.`, tail: '', label };
+  }
   if (plan.verdict === 'n/a') return { value: plan.verdict, note: plan.why, tail: '', label };
 
   let baseNote = '';

@@ -17,7 +17,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { loadPolicy, policyFile } from './policy.mjs';
 import { loadPrefixes, prefixFile, classifyBridge, editDistanceAtMostOne } from './prefixes.mjs';
-import { readTable } from './md-table.mjs';
+import { readTable, isMarker, tableUnder } from './md-table.mjs';
 import { readClaims, CLAIM_ACTIVE_HOURS, sameLaneTwice, claimsFile } from './claims.mjs';
 import { readLanes, lanesFile, closedUnrenamedVerdict } from './lanes.mjs';
 import { laneIdFor } from './naming.mjs';
@@ -75,8 +75,8 @@ const POLICY_TABLES = ['seats', 'repos', 'surfaces', 'liveness', 'exclusive', 't
  * wrote: the exclusive paths are not held, the declared build is not run, and nothing complains.
  */
 function checkPolicySpelling(text, file, problems) {
-  for (const m of text.matchAll(/<!--\s*tables?\s*[:=]?\s*([\w-]+)\s*-->/gi)) {
-    if (/^<!--\s*table:/i.test(m[0]) && POLICY_TABLES.includes(m[1].toLowerCase())) continue;
+  for (const m of text.matchAll(/<!--(.*?)-->/g)) {
+    if (!meantAsMarker(m[1]) || !isMarker(text, m) || !tableUnder(text, m)) continue;
     problems.push({
       file,
       severity: 'error',
@@ -84,10 +84,26 @@ function checkPolicySpelling(text, file, problems) {
     });
   }
   const columns = Object.keys(readTable(text, 'repos')[0]);
-  const near = columns.includes('build') ? null : columns.find((c) => c.startsWith('build') || editDistanceAtMostOne(c, 'build'));
+  const near = columns.includes('build') ? null : columns.find((c) => editDistanceAtMostOne(c, 'build'));
   if (near) {
     problems.push({ file, severity: 'error', message: `the repos table has a column "${near}" and no "build", so every repo is built with npm and the commands in it are never run. Name the column "build"` });
   }
+}
+
+/**
+ * Whether a comment's text was meant as a marker and is not one the router reads: `table:` with a name
+ * it does not know, `table` misspelled or missing its colon, or a table's name with nothing else. A
+ * comment that only begins with the word, like "table of contents", was not.
+ */
+function meantAsMarker(comment) {
+  const text = comment.trim().toLowerCase();
+  if (POLICY_TABLES.includes(text)) return true;
+  const m = /^([a-z]+)\s*([:=]?)\s*(.*)$/.exec(text);
+  if (!m) return false;
+  const [, word, colon, name] = m;
+  if (word === 'table' && /^table:/.test(text) && POLICY_TABLES.includes(name)) return false;
+  const saysTable = word === 'tables' || editDistanceAtMostOne(word, 'table') || [...word].sort().join('') === 'abelt';
+  return saysTable && (colon !== '' || POLICY_TABLES.some((t) => editDistanceAtMostOne(name, t)));
 }
 
 function checkPolicy(root, problems, counts) {
@@ -118,7 +134,8 @@ function checkPolicy(root, problems, counts) {
     if (!r.url && (r.verify.kind === 'sha' || r.verify.kind === 'header')) {
       problems.push({ file, severity: 'error', message: `repo "${r.repo}" is proved by a ${r.verify.kind} echo and has no url to ask, so its live gate can only ever skip; name the url` });
     }
-    const envVar = r.liveness?.auth?.envVar;
+    // Only these three forms read the liveness row's credential.
+    const envVar = ['string', 'sha', 'header'].includes(r.verify.kind) ? r.liveness?.auth?.envVar : null;
     if (envVar && !envVar.startsWith(DEFAULT_ENV_PREFIX)) {
       problems.push({ file, severity: 'error', message: `liveness row for "${r.repo}" reads its credential from ${envVar}, and the probe only reads a variable whose name starts with ${DEFAULT_ENV_PREFIX}, so its live gate can only ever skip` });
     }

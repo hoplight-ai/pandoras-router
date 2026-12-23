@@ -89,7 +89,7 @@ const isExecutableFile = (p) => {
 //     resolves against the process's working directory, and the build's working directory IS the
 //     repository being built. A repository could then ship the executable its own gate runs.
 //   * NOTHING INSIDE THE CHECKOUT IS EVER USED. Not `node_modules/.bin`, not the checkout root, and
-//     not through an absolute PATH entry or a link that lands there: npm and npx put the current
+//     not through an absolute PATH entry, a link that lands there or a link that leads out of it: npm and npx put the current
 //     tree's `node_modules/.bin` at the front of PATH, so the case is ordinary. A match inside the
 //     checkout is passed over and the lookup goes on to the next entry.
 //     The spawn is given the ABSOLUTE path this lookup returned, which also closes the Windows
@@ -109,11 +109,18 @@ export const WINDOWS_SHELL_ONLY_EXT = ['.cmd', '.bat', '.ps1'];
  *   `inside` is a match that was passed over because it sits inside the checkout.
  */
 
-/** Whether `file`, links resolved, sits inside `dir`. */
+/**
+ * Whether `file` is inside `dir`, or is reached through it. The file and every directory above it are
+ * each resolved, because a link inside the checkout is the repository's to point, wherever it leads.
+ */
 function isInside(file, dir) {
   const real = (/** @type {string} */ p) => { try { return fs.realpathSync.native(p); } catch { return nodePath.resolve(p); } };
-  const rel = nodePath.relative(real(dir), real(file));
-  return rel !== '..' && !rel.startsWith(`..${nodePath.sep}`) && !nodePath.isAbsolute(rel);
+  const home = real(dir);
+  for (let p = file; ; p = nodePath.dirname(p)) {
+    const rel = nodePath.relative(home, real(p));
+    if (rel !== '..' && !rel.startsWith(`..${nodePath.sep}`) && !nodePath.isAbsolute(rel)) return true;
+    if (nodePath.dirname(p) === p) return false;
+  }
 }
 
 /**

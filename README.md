@@ -288,9 +288,9 @@ surprise on the day it matters.
   sandbox: don't close a branch you wouldn't build. A green build only counts on a fresh base: a
   branch missing commits that landed on main, other than its own landing merge, records `no` with
   those commits named and the build isn't run. A checkout with no `build` script records `n/a`; one
-  that is gone from disk, whose `package.json` doesn't parse, or with no `node_modules`, an npm that
-  can't be found by those three routes (the skip names each path tried), or a close run with
-  `--no-build`, records `skip`, which is not a pass.
+  that is gone from disk, whose `package.json` doesn't parse or is missing while the branch still
+  tracks one, or with no `node_modules`, an npm that can't be found by those three routes (the skip
+  names each path tried), or a close run with `--no-build`, records `skip`, which is not a pass.
 - **A repo that npm can't build names its own build command in the policy's `build` column**, and
   the close runs that instead: `pnpm build`, `bun run build`, `cargo build --release`,
   `go build ./...`, `make build`. The value is an argument array, never a command line: the command

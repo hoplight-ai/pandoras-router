@@ -10,6 +10,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { replaceFromIndex } from '../src/lib/atomic.mjs';
 
 const REPO = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -130,6 +131,42 @@ T('RED-PROOF a refused apply leaves the index as it found it, so following the a
     const second = apply();
     assert.equal(second.status, 0, second.out);
   });
+});
+
+T('RED-PROOF apply gives a new script the executable bit its patch carries', () => {
+  if (process.platform === 'win32') return; // no mode bits to carry
+  withRepo(({ at }) => fs.writeFileSync(at('run.sh'), '#!/bin/sh\n', { mode: 0o755 }), ({ at, apply, status }) => {
+    const r = apply();
+    assert.equal(r.status, 0, r.out);
+    assert.ok(fs.statSync(at('run.sh')).mode & 0o100, 'run.sh is not executable on disk');
+    assert.deepEqual(status().filter((l) => l[1] !== ' '), [], 'nothing differs between the disk and the index');
+  });
+});
+
+T('RED-PROOF apply refuses a patch that adds a symlink, rather than writing a text file under its name', () => {
+  withRepo(() => {}, ({ at, apply, status }) => {
+    fs.writeFileSync(at('fix.patch'), 'diff --git a/link b/link\nnew file mode 120000\n--- /dev/null\n+++ b/link\n@@ -0,0 +1 @@\n+a.txt\n\\ No newline at end of file\n');
+    const r = apply();
+    assert.notEqual(r.status, 0, 'reported success');
+    assert.match(r.out, /REFUSED[\s\S]*link/);
+    assert.deepEqual(status(), []);
+  });
+});
+
+T('RED-PROOF a rename that fails part-way is reported with what was and was not replaced, and leaves no temporary file', () => {
+  const unlinked = [];
+  const r = replaceFromIndex({
+    files: ['one', 'two', 'three'],
+    readStaged: () => Buffer.from('x'),
+    statTarget: () => null,
+    writeTmp: () => {},
+    rename: (tmp, f) => { if (f === 'two') throw new Error('EBUSY: two is open elsewhere'); },
+    unlink: (tmp) => unlinked.push(tmp),
+  });
+  assert.equal(r.ok, false);
+  assert.deepEqual(r.replaced.map((x) => x.file), ['one']);
+  assert.match(r.why, /two/);
+  assert.deepEqual(unlinked, ['two.atomic-tmp', 'three.atomic-tmp']);
 });
 
 T('a patch that climbs out of the repository, does not apply, or is not a patch is refused and writes nothing', () => {

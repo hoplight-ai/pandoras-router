@@ -1349,6 +1349,46 @@ T('RED-PROOF merged: an undo the lane has not landed, and an edit made on top of
   });
 });
 
+T('RED-PROOF merged: what an older landing changed is not settled by a later pass that left the file as it found it', () => {
+  withLane((w) => {
+    laneWork(w, 'app/one.txt');
+    w.land();
+    g(w.repo, ['revert', '-m', '1', '--no-edit', 'HEAD']);
+    g(w.tree, ['merge', '-q', '--ff-only', 'main']);
+    laneWork(w, 'app/b.txt');
+    laneWork(w, 'app/one.txt');
+    write(w.tree, 'app/one.txt', 'one, as main had it\n');
+    commit(w.tree, 'not after all');
+    w.land();
+    w.report();
+    const r = w.close();
+    mergedIs(r, 'no', 'the first landing is still taken back');
+    assert.match(r.gate('merged').note, /app\/one\.txt/);
+  });
+  // An edit made only inside the merge that landed the lane, and then lost.
+  withLane((w) => {
+    w.row.scope = 'app';
+    laneWork(w, 'app/one.txt');
+    g(w.repo, ['merge', '-q', '--no-ff', '--no-commit', BRANCH]);
+    write(w.repo, 'api/two.txt', 'two, changed to fit\n');
+    commit(w.repo, 'land, with a second file changed to fit');
+    w.report();
+    assert.equal(w.close().status, 'DONE', 'whoever landed it made that edit, and it is not a breach of the lane\'s scope');
+    w.neighbour('api/two.txt', 'two, with enough text in it for git to see a rename of this file as a rename\n');
+    mergedIs(w.close(), 'no', 'part of the landing is gone from main');
+  });
+  // Once landed, a file outside the scope was on main's history, whether or not the lane put it back.
+  withLane((w) => {
+    w.row.scope = 'app';
+    laneWork(w, 'app/one.txt');
+    laneWork(w, 'api/three.txt');
+    g(w.tree, ['revert', '--no-edit', 'HEAD']);
+    w.land();
+    w.report();
+    assert.equal(w.close().gate('in-scope').value, 'no');
+  });
+});
+
 // ---------------------------------------------------------------- the rest
 T('RED-PROOF merged: a lane that reached main through another branch is held to its own files', () => {
   // The lane goes into an integration branch beside a neighbour, and that branch goes into main.

@@ -572,11 +572,11 @@ export function inScopeVerdict({ touched = [], scope = [], declaredNone }) {
  *                                      origin/main` in the lane) it still excludes what neighbours
  *                                      landed on main in the meantime.
  *   merged, or no merge base, and a    the lane's own commits since the base recorded at OPEN. The
- *   base was recorded at OPEN          driver finds them (laneChanges in src/bin/close.mjs): its side of
- *                                      each merge that landed it, and on main's own line only what the
- *                                      branch's reflog says was made there. A first-parent walk was read
- *                                      here before, and took a neighbour's commit for the lane's once the
- *                                      branch had been brought forward onto main.
+ *   base was recorded at OPEN          driver finds them, by the rule above laneChanges in
+ *                                      src/bin/close.mjs: its side of each merge that landed it, and on
+ *                                      main's own line only what the branch's reflog says was made there.
+ *                                      A first-parent walk was read here before, and took a neighbour's
+ *                                      commit for the lane's once the branch had been brought forward.
  *   merged, nothing recorded           diff from the merge base, which is empty, and the note says so;
  *                                      the driver grades it skip, unless a LAND record names the merge.
  *   neither                            nothing to measure.

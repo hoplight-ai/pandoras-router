@@ -206,6 +206,8 @@ export function parseLanes(text) {
         // `landCount` (Router REVERT1, 2026-09-15) counts how many LAND records this lane has, so
         // `planRevert` can refuse "which one" rather than silently reversing the wrong merge.
         landCount: 0,
+        // `landed` is every one of them, oldest first, for the close: each is a landing the lane still owes.
+        landed: [],
         // `revert` (Router REVERT1, 2026-09-15) is filled by a REVERT record and is null until one
         // is written — the same honest-null convention as `land`.
         revert: null,
@@ -231,12 +233,13 @@ export function parseLanes(text) {
       // The permanent identity of a landing: the branch tip at the moment it was merged, and the ONE
       // merge commit that landed it. Gate 7 walks from `tip`; a revert is `git revert -m 1 <merge>`.
       // A LAND row for a lane with no OPEN row still parses, so a hand-merged lane can be recorded.
-      const rec = byLane.get(p[1]) ?? { lane: p[1], repo: p[2], branch: p[3], worktree: '?', port: '-', report: p[7] !== '-' ? p[7] : '?', scope: ['.'], session: '?', opened: '?', status: 'OPEN', merged: '-', green: '-', live: '-', renamed: '-', reportFree: '-', ownerWay: '-', closed: null, reason: '', land: null, landCount: 0, revert: null };
+      const rec = byLane.get(p[1]) ?? { lane: p[1], repo: p[2], branch: p[3], worktree: '?', port: '-', report: p[7] !== '-' ? p[7] : '?', scope: ['.'], session: '?', opened: '?', status: 'OPEN', merged: '-', green: '-', live: '-', renamed: '-', reportFree: '-', ownerWay: '-', closed: null, reason: '', land: null, landCount: 0, landed: [], revert: null };
       rec.land = { tip: p[4], merge: p[5], brief: p[6] !== '-' ? p[6] : null, report: p[7] !== '-' ? p[7] : null, at: p[8] };
       // `landCount` (Router REVERT1, 2026-09-15): every LAND line for this lane increments it, so a
       // lane landed twice is visible to `planRevert` as "more than one", never silently overwritten
       // by the later line the way `rec.land` itself is.
       rec.landCount = (rec.landCount ?? 0) + 1;
+      rec.landed = [...(rec.landed ?? []), { tip: p[4], merge: p[5] }];
       byLane.set(p[1], rec);
     } else if (p[0] === 'REVERT' && p.length >= 7) {
       // REVERT | lane | repo | merge | revert-commit | who | ISO   (Router REVERT1, 2026-09-15,
@@ -253,8 +256,10 @@ export function parseLanes(text) {
       // there, a lane that landed in its first pass has changed nothing and can never close DONE.
       const before = earlier.get(p[1]);
       if (rec && before && p[2].startsWith('RESUME:') && before.repo === rec.repo && before.branch === rec.branch) {
-        const { base, land, landCount, revert } = before;
-        Object.assign(rec, { base, land, landCount, revert });
+        const { base, land, landCount, landed, revert, scope, declaredNone } = before;
+        // What each earlier pass declared is kept beside the newest scope, never added to it: the allocator
+        // reads `scope`, and a pass that is over holds nothing.
+        Object.assign(rec, { base, land, landCount, landed, revert, earlier: [...(before.earlier ?? []), { scope, declaredNone }] });
         earlier.delete(p[1]);
       }
     } else if (p[0] === 'KIND' && p.length >= 3) {

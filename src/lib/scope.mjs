@@ -22,8 +22,9 @@
 //     `src/{a,b}.ts` -> `src`. `..` after a glob is the WHOLE REPO: nothing says where it lands.
 //     `[id]`, `(group)` and `@slot` are real directory names and are compared literally.
 //   - a declaration that is not one readable path (inner whitespace, a comma, a pipe, a quote, an
-//     invisible character) is the WHOLE REPO. LANES.md separates scopes with spaces, so a path with
-//     a space in it could not be read back even if it were unambiguous here.
+//     invisible character) is the WHOLE REPO: it may be two paths.
+//   - a path that still opens with the repo's own name after the strip (`./web/x`, `web/web/x`) is the
+//     repo spelled from the workspace or a folder of that name, and is held as both.
 //   - `.` (or an empty scope) means WHOLE REPO and intersects everything.
 //
 // CONTAINMENT
@@ -34,6 +35,12 @@
 //   fold the same way, so `Web/x` in repo `web` is `x` on macOS and a folder named `Web` on Linux.
 //   Composed and decomposed accents are one name on every disk: macOS stores one file for both, and
 //   on the disks that keep two the cost of folding them is a wait.
+//
+// LINKS
+//   This module reads no disk, so it cannot see that one path is a link to another. The allocator adds
+//   where a declared path THROUGH a link really lands. A lane that declares the PARENT of a linked
+//   directory (`app`, with `app/shared` linked to `lib`) is NOT caught against a lane declaring `lib`:
+//   a lane that writes through a link has to declare where the link points.
 //
 // BUILT-IN EXCLUSIVE PATHS
 //   Lockfiles, package manifests, migration directories and the router's own ledger are global
@@ -144,13 +151,21 @@ export function normalizePath(raw, repo, { caseInsensitive = CASE_INSENSITIVE_DI
   return t;
 }
 
+/** A declared list, canonical. One declaration gives two paths when the repo's own name leads it: see the header. */
 export function normalizeScope(list, repo, opts = {}) {
+  const ci = opts.caseInsensitive ?? CASE_INSENSITIVE_DISK;
   const out = [];
   for (const raw of list ?? []) {
     const n = normalizePath(raw, repo, opts);
     if (n === null) continue;
     if (n === WHOLE_REPO) return [WHOLE_REPO];
-    if (!out.includes(n)) out.push(n);
+    /** @type {string|null} */
+    let p = n;
+    while (p !== null) {
+      if (p === '') return [WHOLE_REPO];
+      if (!out.includes(p)) out.push(p);
+      p = repo ? stripDir(p, repo, ci) : null;
+    }
   }
   return out;
 }

@@ -242,9 +242,13 @@ const SCOPE_ENDS = /^[-*|\s]*[A-Za-z][A-Za-z()/-]*(?: +[A-Za-z()/-]+)*\*{0,2} *(
 // A LIST UNDER THE LABEL IS THE DECLARATION, item by item. Reading only the items that open with a
 // backtick stopped at the first `- src/b.ts` or `- a new file, `src/b.ts`` and lost it and every
 // item after it. An item belongs to the declaration when it is indented under the label, or when the
-// label is not itself a list item; it still ends at one of the brief's own fields.
+// label is not itself a list item; it still ends at one of the brief's own fields. A field is its name
+// AND a colon or a table bar: `- model/user.ts` and `- report template `docs/r.md`` are items.
 const LIST_ITEM = /^\s*(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s+)?/;
-const BRIEF_FIELD = /^(\*\*|(folder|session folder|open the session at|model|why|runs beside|rules stamp|interface|priority|filed|standing|not-before|status|report)\b)/i;
+const FIELD_NAMES = 'folder|session folder|open the session at|model|why|runs beside|rules stamp|interface|priority|filed|standing|not-before|status|report';
+const BRIEF_FIELD = new RegExp(`^\\*{0,2}(${FIELD_NAMES})\\*{0,2}\\s*(\\([^()]*\\))?\\s*[:|]`, 'i');
+// A wrapped line that is nothing but a field's name: `Model`, with its colon lost or cut off.
+const BARE_FIELD = new RegExp(`^(${FIELD_NAMES})$`, 'i');
 const indentOf = (line) => line.length - line.trimStart().length;
 const ticksIn = (s) => s.split('`').length - 1;
 
@@ -278,8 +282,9 @@ function declarationText(lines, at, first, wasCut) {
         const body = t.replace(LIST_ITEM, '');
         const item = LIST_ITEM.test(line) && (under || !labelInList) && /[^\s*,]/.test(tail);
         if (item && (under || !BRIEF_FIELD.test(body))) {
-          if (!body.includes('`') && !bareWords(body).length) continue; // a note between two paths
-        } else if (SCOPE_ENDS.test(line) || !/,\s*$/.test(prev)) break;
+          // A note between two paths, or a bold label that names none: stepped over, not the end.
+          if (!bareWords(body).length && !(body.startsWith('**') ? /`[^`\s]+`/ : /`/).test(body)) continue;
+        } else if (SCOPE_ENDS.test(line) || BARE_FIELD.test(t) || !/,\s*$/.test(prev)) break;
       }
       t = t.replace(LIST_ITEM, '');
     }
@@ -300,20 +305,38 @@ const NOT_A_PATH = /:\/\/|^(and\/or|n\/a|e\.g|i\.e)$/i;
 /**
  * The paths written OUTSIDE the backticks. `Touches: `src/a.ts`, src/b.ts` declares two files, and
  * reading only the backticked one let a neighbour onto the other. A word counts when it is shaped
- * like a path, or when it stands alone between two commas on the label's own line. Prose that
- * happens to look like a path widens the scope, which is the safe direction.
+ * like a path anywhere, or when it stands alone between two separators (a comma, a line break, `and`,
+ * `plus`, `&`, `+`), once a note after it is set aside: `tests`, `Makefile (new)`, `the Makefile`.
+ * Prose that happens to look like a path widens the scope, which is the safe direction.
  */
 function bareWords(text) {
+  const bare = text.replace(LINK, '$1').replace(/`[^`]*`/g, '`');
+  const names = (w) => /[\p{L}\p{N}]/u.test(w) && !w.includes('`') && !NOT_A_PATH.test(w);
+  const shaped = bare.split(/[\s,]+/)
+    .map((w) => w.replace(/^\((?=[^)]*$)/, '').replace(/^([^(]*)\)([.;:]*)$/, '$1').replace(/[.;:]+$/, ''))
+    .filter((w) => names(w) && PATH_WORD.test(w));
+  const alone = bare.replace(/\([^()]*\)/g, ' ').replace(/^\s*\*+/, '').split(/[,\n]|\s(?:and|plus|&|\+)(?=\s)/i)
+    .map((piece) => piece.trim().replace(/(:|\s[\u2014\u2013-])(\s.*)?$/, '').replace(/^((the|a|an|new|also)\s+)+/i, '').replace(/[.;]+$/, ''))
+    .filter((w) => !/[\s()]/.test(w) && (names(w) || /^\*{1,2}$/.test(w)));
+  return [...new Set([...shaped, ...alone])];
+}
+
+/**
+ * The backticked spans that declare something. `(run `npm test` after)` quotes a command inside a note:
+ * it names no file, and a span with a space in it would otherwise read as the whole repo. It is left
+ * out only inside a closed parenthesis and only when no word of it is shaped like a path.
+ */
+function tickedSpans(tail) {
+  // Same length as `tail`, with every span blanked, so a parenthesis inside a span opens no note.
+  const notes = [...tail.replace(/`[^`]*`/g, (s) => '`'.repeat(s.length)).matchAll(/\([^()]*\)/g)];
   const out = [];
-  text.replace(LINK, '$1').replace(/`[^`]*`/g, '`').split('\n').forEach((line, n) => {
-    for (const piece of line.split(',')) {
-      const words = piece.trim().split(/\s+/)
-        .map((w) => w.replace(/^\((?=[^)]*$)/, '').replace(/^([^(]*)\)([.;:]*)$/, '$1').replace(/[.;:]+$/, ''))
-        .filter((w) => /[\p{L}\p{N}]/u.test(w) && !w.includes('`') && !NOT_A_PATH.test(w));
-      const alone = n === 0 && words.length === 1 && !/[`()]/.test(piece);
-      out.push(...words.filter((w) => alone || PATH_WORD.test(w)));
-    }
-  });
+  let n = 0;
+  for (const m of tail.matchAll(/`([^`]+)`/g)) {
+    while (n < notes.length && notes[n].index + notes[n][0].length <= m.index) n++;
+    const words = m[1].trim().split(/\s+/);
+    if (words.length > 1 && notes[n]?.index < m.index && !words.some((w) => PATH_WORD.test(w))) continue;
+    out.push(m[1].trim());
+  }
   return out;
 }
 
@@ -333,7 +356,7 @@ function declaredPaths(tail) {
   // string; this bare-word check has to strip the same leftover markers explicitly.
   const plain = tail.replace(/`/g, '').trim().replace(/^\*+\s*/, '');
   if (/^(none|nothing|n\/a|read-only|readonly|zero repo files)\s*(\((?:[^()]|\([^()]*\))*\))?\.?$/i.test(plain)) return [];
-  const ticked = [...tail.matchAll(/`([^`]+)`/g)].map((x) => x[1].trim());
+  const ticked = tickedSpans(tail);
   const spans = ticked.length
     ? [...ticked, ...bareWords(tail)]
     : tail.replace(LINK, '$1').split(/[,\n]/).map((x) => x.trim().replace(/([^./\\])\.$/, '$1'));
@@ -352,8 +375,10 @@ function declaredPaths(tail) {
 
 /**
  * Every path the brief declares, in source order, unfiltered by repo name: backticked spans and bare
- * paths, on the label's line and its continuation lines. `[]` is an explicit `none`; null is
- * undeclared or unreadable, and the allocator holds the whole repo for it.
+ * paths, on the label's line and its continuation lines. `[]` is an explicit `none`; null is a brief
+ * that declares nothing, and the allocator holds the whole repo for it. A declaration that is there but
+ * could not all be seen (see declarationText) is `.`, the whole repo DECLARED: on the workspace root
+ * the two differ, because an undeclared root lane holds no repo.
  *
  * EVERY `Touches:` LINE COUNTS. Reading only the first let a template's `Touches: none` in a comment
  * speak for the real line below it. A later line inside a code fence is an example and is skipped; a
@@ -372,7 +397,7 @@ export function scopeTokens(rawText) {
     const m = SCOPE_LINE.exec(lines[i]);
     if (!m || (fenced && paths)) continue;
     const { tail, end, whole } = declarationText(lines, i, m[2] ?? '', wasCut);
-    if (!whole) return null;
+    if (!whole) return ['.'];
     const found = declaredPaths(tail);
     if (!found && !paths) return null;
     paths ??= [];

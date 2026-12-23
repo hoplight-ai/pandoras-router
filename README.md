@@ -122,10 +122,12 @@ means probably fine: a brief with no line owns its whole repository and serializ
 means the lane writes no repo file and its close fails by name if it writes one, and a scope that
 can't be compared exactly widens to the parent directory, or to the whole repository when it can't
 be read as one path at all, rather than narrowing, because widening costs a wait and narrowing costs
-somebody's work. 42 paths are exclusive in every repo with no
-configuration: the common lockfiles and package manifests across Node, Rust, Go, Python, Ruby, PHP,
-the JVM, Swift, Dart and Elixir, the usual migrations directories and schema files, and the router's
-own state directory. A repo can add more but can't remove a built-in one.
+somebody's work. The workspace root is the exception to the undeclared rule: a root lane with no
+`**Touches:**` line holds the root's own files but runs beside every repo, so declare the repo paths a
+root lane writes. 42 paths are exclusive in every repo with no configuration: the common lockfiles
+and package manifests across Node, Rust, Go, Python, Ruby, PHP, the JVM, Swift, Dart and Elixir, the
+usual migrations directories and schema files, and the router's own state directory. A repo can add
+more but can't remove a built-in one.
 
 **Verification, after.** An agent says it finished; `close` finds out. The shipped driver measures
 seven gates (`merged`, `green`, `live`, `renamed`, `in-scope`, `findings`, `no-side-files`) and

@@ -139,7 +139,12 @@ export function allocate({ briefs, policy, claims, repoState = new Map(), existi
     // A path through a symbolic link is held under both names: `app/shared/x.ts` with `app/shared`
     // linked to `lib` IS `lib/x.ts`, and a lane declaring that one would write the same file.
     const real = spelled.map((p) => linkTarget(repo, p)).filter((p) => p !== null);
-    const declaredScope = real.includes(WHOLE_REPO) ? [WHOLE_REPO] : [...new Set([...spelled, ...real])];
+    const landed = real.includes(WHOLE_REPO) ? [WHOLE_REPO] : [...new Set([...spelled, ...real])];
+    // A root lane whose DECLARED scope is the whole root (`.`, `**/*.md`, a path with a space in it) may
+    // write inside any repo, so it names them all, here and in the OPEN row. One that declared nothing
+    // names none: see 2b.
+    const declaredScope = repo === ROOT_KEY && scopeDeclared && landed.includes(WHOLE_REPO)
+      ? [WHOLE_REPO, ...[...policy.repos.keys()].filter((r) => r !== ROOT_KEY)] : landed;
 
     // EXCLUSIVE PATHS (2026-08-22, AMENDED 2026-08-24). A scope touching one of the repo's
     // exclusive paths (global machinery: migrations, deploy-all edge functions, package.json) is
@@ -284,7 +289,8 @@ export function allocate({ briefs, policy, claims, repoState = new Map(), existi
     }
 
     // 4. The two cross-repo rules above, against cards already emitted to run NOW: a root lane and a
-    //    repo lane on one file, then two briefs whose names give one lane id.
+    //    repo lane on one file, then two briefs whose names give one lane id, or two ids that differ only
+    //    in characters a directory name cannot carry and so give one checkout.
     if (!firesAfter) {
       for (const c of acrossRoot.flatMap((other) => emittedByRepo.get(other) ?? []).filter((o) => !o.firesAfter)) {
         const x = scopesIntersect(fromHere, seenFromRoot(c.repo, c.guardScope));
@@ -294,8 +300,12 @@ export function allocate({ briefs, policy, claims, repoState = new Map(), existi
       }
     }
     if (!firesAfter) {
-      const twin = cards.find((c) => c.lane === lane && !c.firesAfter);
-      if (twin) firesAfter = `lane ${lane} (${twin.brief}, on ${twin.repo}) — both filenames give the lane id "${lane}", and ${oneLaneId}`;
+      const twin = cards.find((c) => (c.lane === lane || c.checkout === worktreeFor(repo, lane)) && !c.firesAfter);
+      if (twin) {
+        firesAfter = `lane ${twin.lane} (${twin.brief}, on ${twin.repo}) — ${twin.lane === lane
+          ? `both filenames give the lane id "${lane}", and ${oneLaneId}`
+          : `both filenames give the checkout "${twin.checkout}". Rename one of the briefs`}`;
+      }
     }
 
     let report = reportFor(date, repo, lane, slug);

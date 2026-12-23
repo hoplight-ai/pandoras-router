@@ -386,7 +386,7 @@ function card(c) {
   L.push(
     c.scopeDeclared && c.scope.length === 0
       ? '  │  scope     none — declared `Touches: none`, so this lane writes no repo file, holds no writer slot, and serializes against nobody. Gate 7 fails its close on ANY touched path.'
-      : `  │  scope     ${c.scope.join(', ')}${c.scopeDeclared ? '' : '   <- UNDECLARED: no `Touches:` line, so the scope is the whole repo and this lane serializes'}`,
+      : `  │  scope     ${c.scope.join(', ')}${c.scopeDeclared ? (c.scope.includes('.') ? '   <- the whole repo: a declared path names it, or could not be read as one path' : '') : '   <- UNDECLARED: no `Touches:` line, so the scope is the whole repo and this lane serializes'}`,
   );
   // THE CLOSE-LEDGER CROSS-CHECK IS PRINTED IN BOTH DIRECTIONS. When it blocks, the same sentence is
   // already in the QUEUED line at the top of the card and this adds the report filename. When a

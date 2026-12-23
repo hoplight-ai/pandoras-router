@@ -23,8 +23,8 @@ Every verdict sentence starts with the form that ran and the row that named it, 
 proof stands behind a `yes`.
 
 The sha and header forms compare against the lane's commit, chosen by `laneCommitFor` in
-`src/lib/close.mjs`: the merge commit a LAND record names when the checkout knows it, otherwise the
-lane branch's tip. They pass on containment, so a deploy a neighbour pushed on top of this lane
+`src/lib/close.mjs`: the merge commit a LAND record names when the checkout knows it and the lane has
+no work newer than that merge, otherwise the lane branch's tip. They pass on containment, so a deploy a neighbour pushed on top of this lane
 still passes. Auth and timeout for them come from the repo's `liveness` row when it has one.
 
 The close never falls back to the string probe. When the policy names sha or header and that probe

@@ -655,7 +655,7 @@ T('merged: a file that is back where it started by the lane\'s own hand, or back
     }),
     'main took it back and then put it back': (w) => squashedThen(w, () => { takenBack(w); g(w.repo, ['revert', '--no-edit', 'HEAD']); g(w.tree, ['merge', '-q', '--no-edit', 'main']); }),
     'it stayed on main': (w) => squashedThen(w, () => {}),
-    'a neighbour edited it, and the lane took that in': (w) => squashedThen(w, () => { w.neighbour('app/one.txt', 'one, edited since\n'); g(w.tree, ['merge', '-q', '--no-edit', 'main']); }),
+    'a neighbour edited another part of it, and the lane took that in': (w) => squashedThen(w, () => { w.neighbour('app/one.txt', 'app/one.txt, as the lane left it\nand a line of a neighbour\'s\n'); g(w.tree, ['merge', '-q', '--no-edit', 'main']); }),
     'the lane dropped it while merging main, which never had it': (w) => {
       laneWork(w, 'app/one.txt');
       w.neighbour();
@@ -1108,7 +1108,10 @@ const host = (o) => {
   g(o.ws, ['clone', '-q', bare, clone]);
   return {
     pr(from) { g(o.repo, ['push', '-q', 'origin', `${from}:refs/heads/pr`]); g(clone, ['fetch', '-q']); g(clone, ['merge', '-q', '--no-ff', '-m', 'a pull request', 'origin/pr']); g(clone, ['push', '-q', 'origin', 'main']); },
-    revert() { g(clone, ['revert', '-m', '1', '--no-edit', 'HEAD']); g(clone, ['push', '-q', 'origin', 'main']); },
+    squash(from) { g(o.repo, ['push', '-q', '-f', 'origin', `${from}:refs/heads/pr`]); g(clone, ['fetch', '-q']); g(clone, ['merge', '-q', '--squash', 'origin/pr']); commit(clone, 'a pull request, squashed'); g(clone, ['push', '-q', 'origin', 'main']); },
+    edit(rel, text) { write(clone, rel, text); commit(clone, 'a neighbour'); g(clone, ['push', '-q', 'origin', 'main']); },
+    /** Take back one commit: the newest merge, or the squash `rev` names. */
+    revert(rev) { g(clone, ['revert', '--no-edit', ...(rev ? [rev] : ['-m', '1', 'HEAD'])]); g(clone, ['push', '-q', 'origin', 'main']); },
   };
 };
 
@@ -1386,6 +1389,144 @@ T('RED-PROOF merged: what an older landing changed is not settled by a later pas
     w.land();
     w.report();
     assert.equal(w.close().gate('in-scope').value, 'no');
+  });
+});
+
+// ---------------------------------------------------------------- whether main has all of it
+//
+// One file, nine lines, and edits to different lines of it: a version that is not the lane's own can still
+// hold all of the lane's work, and one git merged cleanly can have lost some.
+
+/** @param {Record<string, string>} changed */
+const list = (changed = {}) => [...'abcdefghi'].map((l) => `${l}${changed[l] ?? ''}\n`).join('');
+const LIST = 'app/list.txt';
+/** Lane docs2, open on a repo with that file and a host that merges its pull requests. */
+const onHost = (fn) => routed((o) => {
+  write(o.repo, LIST, list());
+  commit(o.repo, 'a list');
+  const h = host(o);
+  o.open();
+  fn(o, {
+    ...h,
+    first() { o.work(LIST, list({ a: ' lane' })); h.pr(o.branch); },
+    pull: (...how) => g(o.tree, ['pull', '-q', ...(how.length ? how : ['--no-rebase', '--no-edit']), 'origin', 'main']),
+  });
+});
+const missing = (o, why) => {
+  const r = o.close();
+  mergedIs(r, 'no', why);
+  assert.match(r.gate('merged').note, /app\/list\.txt/);
+  notDone(r, why);
+};
+const done = (o, why) => { const r = o.close(); mergedIs(r, 'yes', why); assert.equal(r.status, 'DONE', `${why}: ${r.out}`); };
+
+T('RED-PROOF merged: a first change main took back is not covered by a second one to the same file that landed', () => {
+  for (const [how, between] of Object.entries({ 'closed at once': () => {}, 'after a resume': (o) => o.resume() })) onHost((o, h) => {
+    h.first();
+    between(o);
+    h.revert();
+    o.work(LIST, list({ a: ' lane', i: ' fix' }));
+    h.pr(o.branch);
+    missing(o, how);
+    h.pull();
+    missing(o, `${how}, and main brought in`);
+  });
+  routed((o) => {
+    write(o.repo, LIST, list());
+    commit(o.repo, 'a list');
+    o.open();
+    o.work(LIST, list({ a: ' lane' }));
+    o.must('land', 'docs2');
+    o.must('revert', 'docs2');
+    o.work(LIST, list({ a: ' lane', i: ' fix' }));
+    g(o.repo, ['merge', '-q', '--no-ff', '--no-edit', o.branch]);
+    missing(o, 'landed and reverted by the router');
+  });
+});
+
+T('RED-PROOF merged: the first of two squashed changes to one file, taken back, is missing once the lane has pulled that', () => {
+  onHost((o, h) => {
+    o.work(LIST, list({ a: ' lane' }));
+    h.squash(o.branch);
+    h.pull();
+    o.work(LIST, list({ a: ' lane', i: ' two' }));
+    h.squash(o.branch);
+    h.revert('HEAD~1');
+    h.pull();
+    missing(o, 'main holds only the second');
+  });
+});
+
+T('RED-PROOF merged: a squashed lane that then rebased or reset onto main is on main, and is missed when main loses it', () => {
+  for (const how of ['rebase', 'reset']) onHost((o, h) => {
+    o.work(LIST, list({ a: ' lane' }));
+    h.squash(o.branch);
+    if (how === 'rebase') h.pull('--rebase');
+    else { g(o.tree, ['fetch', '-q', 'origin']); g(o.tree, ['reset', '-q', '--hard', 'origin/main']); }
+    done(o, how);
+    h.revert('HEAD');
+    missing(o, `${how}, then reverted`);
+  });
+  // A first change landed by merge, a second squashed over it, and the branch rebased.
+  onHost((o, h) => {
+    h.first();
+    h.pull();
+    o.work(LIST, list({ a: ' lane', i: ' two' }));
+    h.squash(o.branch);
+    h.pull('--rebase');
+    done(o, 'both are on main');
+  });
+});
+
+T('RED-PROOF merged: a neighbour\'s edit to another line of the file does not take the lane\'s work off main', () => {
+  for (const how of [['--ff'], ['--no-ff', '--no-edit']]) for (const line of ['i', 'b']) onHost((o, h) => {
+    h.first();
+    h.edit(LIST, list({ a: ' lane', [line]: ' neighbour' }));
+    h.pull('--no-rebase', ...how);
+    done(o, `a neighbour on line ${line}, pulled with ${how[0]}`);
+    h.edit(LIST, list({ a: ' neighbour', [line]: ' neighbour' }));
+    missing(o, 'the neighbour rewrote the lane\'s own line');
+  });
+});
+
+T('RED-PROOF in-scope: a resumed lane\'s newest pass is held to its own declaration, whatever an earlier one declared', () => {
+  const stray = (o, first, rel, text, when) => {
+    write(o.tree, rel, text);
+    // Dated by hand: a ledger stamp has whole seconds, and this commit would share one with the row it follows.
+    const at = (s) => new Date(Date.parse(o.rec().opened) + s * 1000).toISOString();
+    g(o.tree, ['add', '-A']);
+    execFileSync('git', ['-C', o.tree, 'commit', '-q', '-m', 'the newest pass'], { env: { ...process.env, GIT_AUTHOR_DATE: at(when ?? 60), GIT_COMMITTER_DATE: at(60) } });
+  };
+  const second = (first, then, wrote, when) => (check) => routed((o) => {
+    o.open(first);
+    o.work('app/one.txt', 'the first pass\n');
+    o.must('land', 'docs2');
+    o.resume(then);
+    g(o.tree, ['merge', '-q', '--ff-only', 'main']);
+    stray(o, first, wrote, 'the second pass\n', when);
+    o.must('land', 'docs2');
+    check(o.close().gate('in-scope'), o);
+  });
+  for (const [first, then, wrote] of [['`.`', '`app/one.txt`', 'api/two.txt'], ['`app`', '`api`', 'app/three.txt'], ['`app`', 'none', 'app/three.txt']]) {
+    second(first, then, wrote)((v) => {
+      assert.equal(v.value, 'no', `${first} then ${then}: ${v.note}`);
+      assert.ok(v.note.includes(wrote), v.note);
+      assert.ok(!v.note.includes(`${wrote}, app/one.txt`) && !v.note.includes('path(s): app/one.txt'), `the first pass's own file was held against it: ${v.note}`);
+    });
+  }
+  second('`app`', '`api`', 'api/two.txt')((v) => assert.equal(v.value, 'yes', v.note));
+  // Written before the second pass opened, committed after it: git does not say which pass it belongs to.
+  second('`app`', '`api`', 'app/three.txt', -60)((v) => {
+    assert.equal(v.value, 'skip', v.note);
+    assert.match(v.note, /app\/three\.txt/);
+  });
+  // A file the first pass changed without declaring it, which the brief of the second then declares.
+  routed((o) => {
+    o.open('`app/one.txt`');
+    o.work('app/three.txt', 'the first pass\n');
+    o.must('land', 'docs2');
+    o.resume('`app/three.txt`');
+    assert.equal(o.close().gate('in-scope').value, 'yes');
   });
 });
 

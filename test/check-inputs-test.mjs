@@ -93,6 +93,17 @@ T('RED-PROOF a liveness row whose credential the probe will always refuse to rea
   });
 });
 
+T('RED-PROOF a credential nothing will read is not an error: the verify form decides whether the probe runs', () => {
+  for (const [verify, named] of /** @type {[string, boolean][]} */ ([['script:prove', false], ['none', false], ['string', true], ['sha:/v:c', true], ['header:/v:x-release', true]])) {
+    withWorkspace(({ root, edit }) => {
+      edit('POLICY.md', '| cli | `string` |', `| cli | \`${verify}\` |`);
+      edit('POLICY.md', 'basic:PANDORAS_REPO_A_PROBE_AUTH', 'basic:REPO_A_PROBE_AUTH');
+      const { problems } = checkWorkspace(root);
+      assert.equal(problems.some((p) => /REPO_A_PROBE_AUTH/.test(p.message)), named, `verify ${verify}: ${said(problems)}`);
+    });
+  }
+});
+
 T('RED-PROOF a repo proved by a sha or header echo with no url to ask is named', () => {
   for (const verify of ['sha:/api/status:release', 'header:/api/status:x-release']) {
     withWorkspace(({ root, edit }) => {

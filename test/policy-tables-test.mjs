@@ -70,6 +70,8 @@ const DROPPED = {
   'missing its leading pipe': policyText(EXCLUSIVE, `${EXCLUSIVE}\n\`api\` | \`src/gen\` |`),
   'in a second table with the same marker': `${example('POLICY.md')}\n<!-- table: exclusive -->\n\n| repo | path |\n|---|---|\n| \`api\` | \`src/gen\` |\n`,
   'as a second path on one row': policyText(EXCLUSIVE, '| `api` | `db/functions` | `src/gen` |'),
+  'under a commented-out row': policyText(EXCLUSIVE, `${EXCLUSIVE}\n<!-- | \`api\` | \`old\` | -->\n| \`api\` | \`src/gen\` |`),
+  'under a line of prose': policyText(EXCLUSIVE, `${EXCLUSIVE}\nGenerated code:\n| \`api\` | \`src/gen\` |`),
 };
 
 // ---------------------------------------------------------------- end to end
@@ -104,6 +106,68 @@ T('RED-PROOF two exclusive paths written in one cell are refused, not read as on
       assert.ok(checkWorkspace(root).problems.some((p) => /one path per row/.test(p.message)), `check said nothing about ${cell}`);
     });
   }
+});
+
+T('RED-PROOF two exclusive paths in one cell are refused however they are separated, and a path with a space in it still loads', () => {
+  for (const cell of ['db/functions,src/gen', 'db/functions src/gen', 'db/functions; src/gen', 'db/functions and src/gen', 'db/functions<br>src/gen', '`db/functions src/gen`']) {
+    assert.throws(() => load(policyText(EXCLUSIVE, `| \`api\` | ${cell} |`)), /one path per row/, `${cell} was read as one path`);
+  }
+  for (const cell of ['docs/Meeting notes.md', 'My Files', 'src/a+b', 'src/@scope/x (old)']) {
+    assert.ok(load(policyText(EXCLUSIVE, `| \`api\` | \`${cell}\` |`)).repos.get('api').exclusive.includes(cell), `${cell} is one path`);
+  }
+});
+
+// ---------------------------------------------------------------- a marker, and a sentence about one
+
+T('RED-PROOF a sentence that quotes a marker does not block the workspace, before the table or after it', () => {
+  const sentence = 'The `<!-- table: exclusive -->` marker anchors the exclusive table.';
+  const cases = {
+    'after the table': `${example('POLICY.md')}\n${sentence}\n`,
+    'before the table': policyText('## Seats', `${sentence}\n\n## Seats`),
+    'in front of a table of its own': policyText('## Seats', `Each table has a marker such as \`<!-- table: exclusive -->\`:\n\n| name | read by |\n|---|---|\n| x | y |\n\n## Seats`),
+    'with no backticks': `${example('POLICY.md')}\nThe <!-- table: exclusive --> marker anchors the table above.\n`,
+    'as a placeholder': `${example('POLICY.md')}\nA marker is \`<!-- table: name -->\`.\n`,
+    'as a comment that only starts with the word': `${example('POLICY.md')}\n<!-- tables below -->\n`,
+  };
+  for (const [where, policy] of Object.entries(cases)) {
+    withWorkspace(policy, (root) => {
+      const { problems } = checkWorkspace(root);
+      assert.deepEqual(problems.map((p) => p.message), [], `a marker quoted ${where} was read as a marker`);
+      assert.deepEqual(loadPolicy(root).repos.get('api').exclusive, load(example('POLICY.md')).repos.get('api').exclusive);
+    });
+  }
+});
+
+T('a real marker whose table is not directly under it is still refused, never read as a sentence', () => {
+  const M = '<!-- table: exclusive -->';
+  for (const [what, to] of Object.entries({
+    'prose under it': `${M}\n\nOne lane at a time.`,
+    'words after it': `${M} (one lane at a time)`,
+    'words around it': `Exclusive: ${M} (one lane at a time)`,
+    'backticks around it': `\`${M}\``,
+  })) {
+    assert.throws(() => load(policyText(M, to)), /exclusive/, `${what}: the table was dropped in silence`);
+  }
+  assert.throws(() => load(`${example('POLICY.md')}\n${M}\n\nMore of them:\n\n| repo | path |\n|---|---|\n| \`api\` | \`src/gen\` |\n`), /twice/, 'a second table was dropped in silence');
+  assert.deepEqual(load(policyText(M, `Exclusive: ${M}`)).repos.get('api').exclusive, load(example('POLICY.md')).repos.get('api').exclusive, 'words before the marker always loaded');
+});
+
+T('RED-PROOF a marker misspelled in more than one letter is named by check too', () => {
+  for (const marker of ['<!-- table: exclusive paths -->', '<!-- tabel: exclusive -->', '<!-- table: exclusive (optional) -->', '<!-- exclusive -->']) {
+    withWorkspace(policyText('<!-- table: exclusive -->', marker), (root) => {
+      const { problems } = checkWorkspace(root);
+      assert.ok(problems.some((p) => p.message.includes(marker)), `check said nothing about ${marker}, and the table under it is read by nothing`);
+    });
+  }
+  withWorkspace(`${example('POLICY.md')}\n## Notes\n\n<!-- table of contents -->\n\n| x | y |\n|---|---|\n| 1 | 2 |\n`, (root) => {
+    assert.deepEqual(checkWorkspace(root).problems, [], 'a comment that is not a marker was called one');
+  });
+});
+
+T('RED-PROOF a column that only starts with the word build is not a misspelled build column', () => {
+  withWorkspace(policyText('| url | build |', '| url | build notes |'), (root) => {
+    assert.deepEqual(checkWorkspace(root).problems.map((p) => p.message), []);
+  });
 });
 
 T('RED-PROOF a misspelled table marker is named by check: the table under it is read by nothing', () => {
@@ -166,6 +230,29 @@ T('RED-PROOF a port that is not a port number is refused; the card used to print
   assert.equal(load(example('POLICY.md')).repos.get('docs').port, null, '"-" still means no dev server');
 });
 
+T('RED-PROOF a repos table with no port column is told the column is missing, not that a port is "undefined"', () => {
+  assert.throws(() => load(policyText('| dispatch | port |', '| dispatch | prt |')), (/** @type {any} */ e) => {
+    assert.doesNotMatch(e.message, /undefined/);
+    assert.match(e.message, /no "port" column/);
+    return true;
+  });
+});
+
+T('RED-PROOF a password is not repeated from a url with no scheme, or from a row quoted whole', () => {
+  const url = '| https://web.example.com | - |';
+  for (const [to, why] of [
+    ['| probe:hunter2@web.example.com | - |', /must be an absolute http\(s\) URL/],
+    ['| probe:hun/hunter2@web.example.com | - |', /must be an absolute http\(s\) URL/],
+    ['| https://probe:hunter2@web.example.com | - | extra |', /extra would be dropped/],
+  ]) {
+    assert.throws(() => load(policyText(url, String(to))), (/** @type {any} */ e) => {
+      assert.match(e.message, /** @type {RegExp} */ (why));
+      assert.doesNotMatch(e.message, /hunter2/, `the refusal printed the password: ${to}`);
+      return true;
+    });
+  }
+});
+
 T('RED-PROOF a repos row with no repo name is refused, not skipped', () => {
   assert.throws(() => load(policyText('| `docs` | 3 |', '|  | 3 |')), /no repo name/);
   assert.equal(load(policyText('| `docs` | 3 |', '| | | | | | | | | |\n| `docs` | 3 |')).repos.size, 4, 'a wholly blank spacer row still means nothing');
@@ -200,6 +287,37 @@ T('readTable: prose, a heading or another marked table may follow a table with o
   assert.equal(t('\nSome prose.\n\n| x | y |\n|---|---|\n| 1 | 2 |\n'), 1, 'an unmarked table of its own is not a stray row');
   assert.equal(t('## Heading\n'), 1);
   assert.equal(t('\n<!-- table: u -->\n\n| a |\n|---|\n| 1 |\n'), 1);
+});
+
+T('RED-PROOF readTable: a row left behind by a comment, a sentence, a heading or a blank line is refused, however it is written', () => {
+  const read = (after) => readTable(`<!-- table: t -->\n\n| a | b |\n|---|---|\n| 1 | 2 |\n${after}`, 't').length;
+  for (const after of [
+    '<!-- note -->\n| 3 | 4 |\n',
+    '<!-- | 9 | 9 | -->\n| 3 | 4 |\n',
+    '\n<!-- note -->\n| 3 | 4 |\n',
+    'More:\n| 3 | 4 |\n',
+    '\nMore:\n\n| 3 | 4 |\n',
+    '\n3 | 4 |\n',
+    '<!-- note -->\n3 | 4\n',
+    '\n### More\n\n| 3 | 4 |\n',
+    '\n| 3 | 4 |\n| | |\n',
+  ]) {
+    assert.throws(() => read(after), /ignored/, `the row was dropped in silence: ${JSON.stringify(after)}`);
+  }
+});
+
+T('RED-PROOF readTable: what is not a row is not refused as one', () => {
+  const read = (after) => readTable(`<!-- table: t -->\n\n| a | b |\n|---|---|\n| 1 | 2 |\n${after}`, 't').length;
+  for (const after of [
+    '## Env | secrets\n',
+    '\nRun `a | b` to list them.\n',
+    '\n<!--\n| 3 | 4 |\n-->\n',
+    '\nTo add one:\n\n```\n| 3 | 4 |\n```\n',
+    '\n| x | y\n|---|---\n| 1 | 2\n',
+    '\r\n## Next\r\n',
+  ]) {
+    assert.equal(read(after), 1, JSON.stringify(after));
+  }
 });
 
 T('RED-PROOF readTable: one column named twice is refused, because the second would replace the first', () => {

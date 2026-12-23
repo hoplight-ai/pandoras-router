@@ -97,6 +97,50 @@ T('RED-PROOF a lane whose worktree is gone from disk is never green: nothing was
   });
 });
 
+const BUILDS = JSON.stringify({ name: 'web', version: '1.0.1', scripts: { build: 'x' } });
+
+/** Ways a tracked package.json stops being a file in the checkout. Each gets the file's path. */
+const LOST = {
+  'was deleted': () => {},
+  'is a directory': (file) => fs.mkdirSync(file),
+  'is a link to nothing': (file) => fs.symlinkSync('nowhere.json', file),
+};
+for (const [how, damage] of Object.entries(LOST)) {
+  T(`RED-PROOF a checkout whose package.json ${how}, while the branch still tracks one, is never green`, async () => {
+    await withTemp((ws) => {
+      const { npm, lane } = laneWorkspace(ws, BUILDS);
+      const file = path.join(lane, 'package.json');
+      fs.rmSync(file);
+      try { damage(file); } catch (e) {
+        if (process.platform === 'win32' && e.code === 'EPERM') return; // a file link needs a privilege there
+        throw e;
+      }
+      const r = close(ws, npm);
+      assert.equal(r.green, 'skip', `green graded ${r.green}: ${r.note}`);
+      assert.match(r.note, /package\.json/);
+      assert.equal(r.status, 'PARTIAL');
+    });
+  });
+}
+
+T('a lane that removed its package.json on purpose has no build, and the close still says n/a', async () => {
+  await withTemp((ws) => {
+    const { npm, lane } = laneWorkspace(ws, BUILDS);
+    g(lane, ['rm', '-q', 'package.json']);
+    g(lane, ['commit', '-q', '-m', 'no longer an npm project']);
+    g(path.join(ws, 'web'), ['merge', '-q', '--ff-only', BRANCH]);
+    assert.equal(close(ws, npm).green, 'n/a');
+  });
+});
+
+T('RED-PROOF a package.json saved with a byte-order mark is read the way npm reads it, and is built', async () => {
+  await withTemp((ws) => {
+    const { npm } = laneWorkspace(ws, `\ufeff${BUILDS}`);
+    const r = close(ws, npm);
+    assert.equal(r.green, 'yes', `green graded ${r.green}: ${r.note}`);
+  });
+});
+
 T('a checkout that is there and simply has no package.json is still n/a, and so is one with no build script', async () => {
   await withTemp((dir) => {
     assert.equal(buildPlan({ checkout: dir, pkg: null, nodeModules: false }).verdict, 'n/a');
@@ -145,6 +189,26 @@ T('RED-PROOF a declared command is never taken from inside the checkout, even wh
     assert.equal(only.verdict, 'skip', `the repository's own ${only.command} would run as its gate`);
     assert.match(only.why, /inside/);
     assert.equal(plan(inside, outside).command, path.join(outside, exe), 'the lookup did not go on to the next PATH entry');
+  });
+});
+
+T('RED-PROOF a link inside the checkout that leads out of it is still the repository choosing what runs', async () => {
+  await withTemp((ws) => {
+    const checkout = path.join(ws, 'web-lane');
+    const outside = path.join(ws, 'tools');
+    const exe = process.platform === 'win32' ? 'demo-tool.exe' : 'demo-tool';
+    for (const d of [checkout, outside]) fs.mkdirSync(d);
+    fs.writeFileSync(path.join(outside, exe), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    // Directory junctions, which need no privilege on Windows; elsewhere the type is ignored.
+    fs.symlinkSync(outside, path.join(checkout, 'bin'), 'junction');
+    fs.symlinkSync(checkout, path.join(ws, 'alias'), 'junction');
+    const plan = (dir) => buildPlan({ checkout, pkg: null, build: { command: 'demo-tool', args: [], label: 'demo-tool' }, env: { PATH: dir } });
+    for (const dir of [path.join(checkout, 'bin'), path.join(ws, 'alias', 'bin')]) {
+      const p = plan(dir);
+      assert.equal(p.verdict, 'skip', `${path.relative(ws, dir)} is in the repository, and its ${exe} would run as the repository's own gate`);
+      assert.match(p.why, /inside/);
+    }
+    assert.equal(plan(outside).command, path.join(outside, exe), 'the same file reached from outside the checkout is still used');
   });
 });
 

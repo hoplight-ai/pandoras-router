@@ -179,6 +179,13 @@ export function sameLaneTwice(rows, repo) {
 export function appendToClaims(root, block) {
   return withLock(root, () => {
     const file = claimsFile(root);
+    if (!fs.existsSync(file)) {
+      // Not created here. The file is the only record of who is writing where, so its absence is a
+      // workspace to put right, never an empty board to start writing on.
+      const e = /** @type {Error & {code?:string}} */ (new Error(`claim REFUSED — ${file} does not exist, so nobody's claim can be read or written. Copy examples/CLAIMS.md there. Nothing was written.`));
+      e.code = 'LOCK_NO_STATE';
+      throw e;
+    }
     const before = fs.readFileSync(file, 'utf8');
     writeStateFile(root, file, before.endsWith('\n') ? `${before}${block}\n` : `${before}\n${block}\n`);
   });
@@ -209,7 +216,7 @@ export function appendClaim(root, { repo, chat, stamp, session, note = null }) {
 export function rewriteClaims(root, transform) {
   return withLock(root, () => {
     const file = claimsFile(root);
-    const before = fs.readFileSync(file, 'utf8');
+    const before = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : ''; // no file, nothing to release
     const out = transform(before);
     if (out.text !== before) writeStateFile(root, file, out.text);
     return out;

@@ -21,6 +21,10 @@
 // claim has no brief, so if the line does not carry its own reason then nobody arriving later can
 // tell a live writer from a crashed one, and every hand-release becomes a guess.
 //
+// A DIRECT CLAIM HOLDS THE WHOLE REPO, because it declares no files. That is how the allocator has
+// always read one: no lane opens beside it. `take` holds to the same rule from the other side, and is
+// refused while any lane or claim that may write is active on the repo, whatever the writer cap says.
+//
 // WHAT THIS DELIBERATELY DOES NOT DO: it never offers to delete somebody else's claim line. A
 // refusal that hands you a removal remedy is the defect Ops-BETA2 exists to fix; building a second
 // copy of it here would be building the bug on purpose.
@@ -38,6 +42,7 @@ import {
   CLAIM_ACTIVE_HOURS,
 } from '../lib/claims.mjs';
 import { readArgs } from '../lib/open.mjs';
+import { readLanes } from '../lib/lanes.mjs';
 import { withLock } from '../lib/lock.mjs';
 import { localDate } from '../lib/naming.mjs';
 
@@ -54,16 +59,20 @@ function die(lines) {
  * A session-unique-ish id that is NOT derived from a lane. `dispatch-lane-<lane>` is lane-derived,
  * so two sessions of one lane produce byte-identical lines and no comparison can separate them —
  * measured, and it is the whole subject of Ops-BETA2. This one carries the wall clock, so two
- * direct claims a second apart are already distinguishable.
+ * direct claims a second apart are already distinguishable, and a number when the same title took
+ * another inside one second: a release goes by this id, and must not release both.
  */
-function directId(chat, now) {
+function directId(chat, now, rows) {
   const slug = String(chat)
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, '-')
     .replace(/^-|-$/g, '')
     .slice(0, 32) || 'dispatch';
   const t = now.toISOString().slice(11, 19).replace(/:/g, '');
-  return `direct-${slug}-${t}`;
+  const id = `direct-${slug}-${t}`;
+  let n = 1;
+  while (rows.some((r) => r.session === (n > 1 ? `${id}-${n}` : id))) n++;
+  return n > 1 ? `${id}-${n}` : id;
 }
 
 // ------------------------------------------------------------------ take
@@ -115,11 +124,21 @@ function take(argv) {
     const { rows } = readClaims(ROOT, now.getTime());
     const held = activeWriters(rows, repo);
 
-    if (held.length >= rp.writers) {
-      const lines = [
-        'claim take REFUSED — the repo is at its writer cap',
-        `  ${repo} allows ${rp.writers} writer(s) and ${held.length} active claim(s) hold it now:`,
-      ];
+    // Only a lane whose OPEN record declared `Touches: none` is known to write nothing here.
+    const writesNothing = new Set(readLanes(ROOT).filter((l) => l.status === 'OPEN' && l.declaredNone).map((l) => l.session));
+    const overlaps = held.some((h) => !h.session || !writesNothing.has(h.session));
+
+    if (held.length >= rp.writers || overlaps) {
+      const lines = held.length >= rp.writers
+        ? [
+          'claim take REFUSED — the repo is at its writer cap',
+          `  ${repo} allows ${rp.writers} writer(s) and ${held.length} active claim(s) hold it now:`,
+        ]
+        : [
+          'claim take REFUSED — a direct claim holds the whole repo, and somebody is writing in it',
+          `  ${repo} has room for ${rp.writers} writers, but only for lanes whose declared files do not overlap. A direct`,
+          '  claim declares none, so it overlaps every one of these. Write a brief with a `Touches:` line, or wait:',
+        ];
       for (const h of held) {
         lines.push(`    "${h.chat}" [${h.session || 'no session field'}] opened ${h.ageH.toFixed(1)}h ago`);
       }
@@ -131,7 +150,7 @@ function take(argv) {
       return { refused: lines };
     }
 
-    const session = idArg || directId(chat, now);
+    const session = idArg || directId(chat, now, rows);
     const stamp = now.toISOString().replace(/\.\d+Z$/, 'Z');
 
     // The comment block is the part that survives. A bare line with no reason is what produced the
@@ -180,10 +199,10 @@ function release(argv) {
     // file is that a released block STAYS as history and gains a RELEASED line, so do that: rewrite the
     // instruction in place rather than deleting the block.
     const marker = `# Release it with: pandoras-router claim release --id ${id}`;
+    // Whole lines only: `--id ops` is also how the instruction for a live `--id ops-2` begins.
+    const done = `# RELEASED ${localDate(new Date())} by \`claim release --id ${id}\`. Not held any more.`;
     rewriteClaims(ROOT, (text) => ({
-      text: text.includes(marker)
-        ? text.split(marker).join(`# RELEASED ${localDate(new Date())} by \`claim release --id ${id}\`. Not held any more.`)
-        : text,
+      text: text.split('\n').map((l) => (l.trimEnd() === marker ? done : l)).join('\n'),
     }));
     return out;
   });

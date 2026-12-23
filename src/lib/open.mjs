@@ -180,6 +180,9 @@ export function openRefusal({ blockingChat, blockingSession, myChat, mySession, 
  * `--queued` OVERRIDES ONLY THE REASON THE DISPATCHER WAS SHOWN. A dispatcher who read "queued behind
  * X" and chose to open anyway made that decision about X. If the re-read says queued for a DIFFERENT
  * reason (a lane that opened in the seconds between), that decision was never made, and it refuses.
+ * The reason names ONE holder, so comparing it is not enough: two dispatchers overriding the same old
+ * claim at the same moment both read that claim's name again, and both opened. `joined` is a claim
+ * that was not on the board the dispatcher was shown, and it refuses whatever the reason says.
  *
  * Pure: no disk, no git, no lock. The caller holds the lock.
  *
@@ -187,9 +190,11 @@ export function openRefusal({ blockingChat, blockingSession, myChat, mySession, 
  * @param {object} o.card        the card the dispatcher was shown (first read)
  * @param {object|null} o.freshCard  the same brief's card from the re-read under the lock, or null
  * @param {boolean} o.queued     was --queued passed
+ * @param {{chat:string, session?:string, ageH?:number}|null} [o.joined]  a writer's claim on this
+ *   repo that the re-read found and the first read did not
  * @returns {{ok:boolean, why:string|null, blockedBy:object|null}}
  */
-export function openCasVerdict({ card, freshCard, queued }) {
+export function openCasVerdict({ card, freshCard, queued, joined = null }) {
   if (!freshCard) {
     return {
       ok: false,
@@ -199,6 +204,13 @@ export function openCasVerdict({ card, freshCard, queued }) {
   }
   if (!freshCard.firesAfter) return { ok: true, why: null, blockedBy: null };
   if (queued && card?.firesAfter && card.firesAfter === freshCard.firesAfter) {
+    if (joined) {
+      return {
+        ok: false,
+        why: `active claim "${joined.chat}" — taken after the card --queued was answering, so overriding "${card.firesAfter}" did not cover it`,
+        blockedBy: { chat: joined.chat, session: joined.session || null, ageH: joined.ageH ?? 0 },
+      };
+    }
     return { ok: true, why: null, blockedBy: freshCard.blockedBy ?? null };
   }
   return { ok: false, why: freshCard.firesAfter, blockedBy: freshCard.blockedBy ?? null };

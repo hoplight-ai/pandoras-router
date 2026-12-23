@@ -18,7 +18,9 @@
 //      own words, if this card no longer fires. Two dispatchers opening overlapping lanes at the
 //      same moment used to both succeed here. See openCasVerdict in lib/open.mjs.
 //   4. Refuses an existing branch or an existing checkout directory. Reusing a branch name that
-//      has already been merged is the consumed-name rule's failure mode in git form.
+//      has already been merged is the consumed-name rule's failure mode in git form. Refuses a lane
+//      id a running lane already holds, in this repo or another: two briefs named `Web-FIX1-...` and
+//      `Api-FIX1-...` both derive `fix1`, and every record and claim is joined on it.
 //   5. Appends the four-field claim line to CLAIMS.md.
 //   6. Appends an OPEN record to LANES.md carrying the lane's declared file scope — which is the
 //      only place an active lane's scope is written down, and therefore the thing that makes a
@@ -29,8 +31,9 @@
 //      record. A card whose target is NOT a git repository (a workspace root, say) opens IN PLACE
 //      instead: no branch, no checkout, claim and ledger record only. See lib/open.mjs.
 //
-// The port is base + (open lanes already on this repo), so two lanes in one repo do not fight over
-// 5173 and nobody has to remember which one took it.
+// The port is the first one from the repo's base up that no open lane holds, so two lanes do not fight
+// over 5173 and nobody has to remember which one took it. It used to be base + the number of open
+// lanes, which handed out a running lane's port as soon as an earlier lane closed.
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -38,7 +41,7 @@ import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { gather, decide } from './lane-alloc.mjs';
 import { git, isRepo, repoDirFor } from '../lib/gitread.mjs';
-import { appendClaim, releaseClaim, cellText } from '../lib/claims.mjs';
+import { appendClaim, releaseClaim, activeWriters, cellText } from '../lib/claims.mjs';
 import { recordOpen, recordNote, readLanes, encodeScope } from '../lib/lanes.mjs';
 import { laneOpenPlan, openRefusal, openCasVerdict, resumeVerdict, readArgs, IN_PLACE } from '../lib/open.mjs';
 import { laneKey } from '../lib/lanes.mjs';
@@ -342,12 +345,22 @@ function main() {
 
   /**
    * Everything that depends on the ledger: resume, the existing-checkout and existing-branch
-   * refusals, the port, the branch and worktree the OPEN row names. A function of the ledger it is
-   * handed, because it runs twice: once against the allocator's read for --dry-run, and once against
+   * refusals, the port, the branch and worktree the OPEN row names. A function of the board it is
+   * handed (decide()'s ledger, claims and orphans), because it runs twice: once against the allocator's read for --dry-run, and once against
    * the re-read INSIDE the lock for the real open, so the port and the resume verdict are never
    * computed from a ledger somebody else has since appended to.
    */
-  const planFrom = (ledger) => {
+  const planFrom = ({ openLanes: ledger, claims, orphans }) => {
+    // ONE LANE ID, ONE RUNNING LANE. The ledger folds records by lane id and a close releases claims by
+    // session id, and both come from the brief's lane token. A second OPEN under an id in use replaced
+    // the running lane's scope, so the next overlapping lane was let in, and closing either lane
+    // released both. `--queued` does not reach here: it overrides a wait, not an identity.
+    const running = ledger.find((l) => l.lane === card.lane && l.status === 'OPEN' && !orphans.has(l.lane)
+      && claims.rows.some((c) => !c.malformed && !c.stale && c.session === l.session));
+    if (running) {
+      return { refusal: `lane id "${card.lane}" belongs to a lane that is still running on ${running.repo}, opened ${running.opened}.\n  Records and claims are joined on that id, so a second lane under it would take over the first one's scope.\n  Close that lane first, or rename this brief so its lane token is its own. Nothing was written.` };
+    }
+
     // RESUME (Gov-GAMMA1 W2). A PARTIAL close leaves its checkout standing by design, and this script
     // used to refuse every one of them — so every retry of a partial lane left the machinery and was
     // stitched by hand. The refusal is unchanged for every OTHER existing directory; see resumeVerdict
@@ -365,8 +378,9 @@ function main() {
       if (branchExists) return { refusal: `branch ${card.branch} already exists in ${card.repo}. Branch names are never reused — a merged name reused is the consumed-name rule's failure in git form. Rename the brief or open with a new lane id.` };
     }
 
-    const openHere = ledger.filter((l) => l.status === 'OPEN' && l.repo === card.repo).length;
-    const port = card.port ? card.port + openHere : null;
+    const portsHeld = new Set(ledger.filter((l) => l.status === 'OPEN').map((l) => Number(l.port)));
+    let port = card.port || null;
+    while (port && portsHeld.has(port)) port++;
     // ON RESUME THE BRANCH COMES FROM THE LEDGER, not from the card. The card derives a branch name
     // from the brief's filename, and a brief renamed between passes would derive a different one — at
     // which point the lane would be told to work on a branch its own checkout is not standing on.
@@ -377,7 +391,7 @@ function main() {
   };
 
   if (dry) {
-    const p = planFrom(r.openLanes);
+    const p = planFrom(r);
     if (p.refusal) die(p.refusal);
     const plan = [
       p.resume.resume
@@ -411,10 +425,12 @@ function main() {
   const opened = withLock(ROOT, () => {
     const fresh = decide(r);
     const freshCard = fresh.cards.find((c) => c.brief === brief) ?? null;
-    const cas = openCasVerdict({ card, freshCard, queued: allowQueued });
+    const shown = new Set(activeWriters(r.claims.rows, card.repo).map((c) => c.raw));
+    const joined = activeWriters(fresh.claims.rows, card.repo).find((c) => !shown.has(c.raw)) ?? null;
+    const cas = openCasVerdict({ card, freshCard, queued: allowQueued, joined });
     if (!cas.ok) return { cas };
 
-    const p = planFrom(fresh.openLanes);
+    const p = planFrom(fresh);
     if (p.refusal) return { refusal: p.refusal };
 
     // THE RESUMED MARKER IS A COMMENT LINE, NOT A FOURTH-FIELD SUFFIX, and that is deliberate. The
@@ -439,11 +455,16 @@ function main() {
       const added = git(repoDir, ['worktree', 'add', '-b', card.branch, checkoutDir, baseRef]);
       if (added === null || !fs.existsSync(checkoutDir)) {
         // The records are already written. The claim is released as commented history so the repo is
-        // not held by a lane with nowhere to work, and a NOTE says why. The OPEN row stays: this file is
-        // append-only, and its missing checkout is exactly what the orphan probe reads as a freed slot.
+        // not held by a lane nobody was told to start, and a NOTE says why. The OPEN row stays: this
+        // file is append-only, and either its missing checkout or its missing claim is what the board
+        // reads as an orphan. A `post-checkout` hook that fails makes git exit non-zero with the
+        // checkout already in place, so which of the two it was is looked at rather than assumed.
+        const left = fs.existsSync(checkoutDir);
         const released = releaseClaim(ROOT, session);
         recordNote(ROOT, card.lane, `WORKTREE-FAILED: git worktree add failed after the claim and OPEN row were written; ${released.length} claim line(s) released. Record the CLOSE with: pandoras-router close ${card.lane}`);
-        return { refusal: `git worktree add failed for ${card.checkout}, after the claim and the OPEN row were written.\n  The claim was released (commented, in CLAIMS.md) and a WORKTREE-FAILED note is in LANES.md.\n  The OPEN row stands with no checkout, which the board reads as an orphan with its slot freed.\n  Record the CLOSE with: pandoras-router close ${card.lane}` };
+        return { refusal: `git worktree add failed for ${card.checkout}, after the claim and the OPEN row were written.\n  The claim was released (commented, in CLAIMS.md) and a WORKTREE-FAILED note is in LANES.md.\n  ${left
+          ? `git left a checkout at ${card.checkout} before it failed (a post-checkout hook does this). Nothing here removed it.`
+          : 'The OPEN row stands with no checkout, which the board reads as an orphan with its slot freed.'}\n  Record the CLOSE with: pandoras-router close ${card.lane}` };
       }
     }
     return { p, claimLine, ledgerLine, overrode: freshCard.firesAfter };

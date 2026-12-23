@@ -70,10 +70,12 @@ serialize. The `merged` gate classifies a path the branch touched that main also
 branch started as `MAIN-MOVED`, grades the lane `no`, and names that path (`classifyPath` and
 `gradeMerge` in `src/lib/close.mjs`); that catches two lanes in one file, and it does not fire on
 the example, because the two lanes touched different files. The `green` gate builds the lane's own
-checkout, not main with both lanes merged. The fresh-base rule (`freshBaseVerdict`) is the
-library's mechanism for demanding a build on top of current main, and the shipped close driver does
-not call it. So on the example as stated, with no exclusive row, nothing in the shipped driver
-stops the pair. The router does not claim it can.
+checkout, not main with both lanes merged. It does require that checkout to hold main's head first
+(`freshBaseFromRevList` in `src/lib/close.mjs`, over `freshBaseVerdict`), so if the first lane has
+landed when the second one closes, the second lane's build has to pass with the first lane's work in
+it. A repo with no build has nothing to run, and a build that does not exercise the shared field
+passes. If the second lane closes before the first lands, its build never saw that work, and nothing
+in the shipped driver stops the pair. The router does not claim it can.
 
 **Cost.** Two lanes that share an interface and no file are not stopped. The operator carries the
 knowledge of which paths are global machinery, and an `exclusive` table that is too short lets a

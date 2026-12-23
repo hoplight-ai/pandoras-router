@@ -571,20 +571,21 @@ export function inScopeVerdict({ touched = [], scope = [], declaredNone }) {
  *                                      net change, and after a fresh-base merge (`git merge
  *                                      origin/main` in the lane) it still excludes what neighbours
  *                                      landed on main in the meantime.
- *   merged, or no merge base, and a    WALK from the base recorded at OPEN: the paths the lane's own
- *   base was recorded at OPEN          commits changed, `log --no-merges --first-parent
- *                                      <recorded>..<branch>`. The branch is never moved by a landing
- *                                      (src/bin/lane-land.mjs), so its first-parent line is the lane's.
+ *   merged, or no merge base, and a    the lane's own commits since the base recorded at OPEN. The
+ *   base was recorded at OPEN          driver finds them (laneChanges in src/bin/close.mjs): its side of
+ *                                      each merge that landed it, and on main's own line only what the
+ *                                      branch's reflog says was made there. A first-parent walk was read
+ *                                      here before, and took a neighbour's commit for the lane's once the
+ *                                      branch had been brought forward onto main.
  *   merged, nothing recorded           diff from the merge base, which is empty, and the note says so;
- *                                      the zero-commit reading then grades it skip, not a pass.
+ *                                      the driver grades it skip, unless a LAND record names the merge.
  *   neither                            nothing to measure.
  *
  * WHY NOT A PLAIN DIFF FROM THE RECORDED BASE, which is what the finding proposed. A lane that brought
  * main in before landing (the fresh-base rule requires exactly that) carries every file a neighbour
  * landed since OPEN in `diff <recorded>..<branch>`, and gate 7 would name those files as this lane's
- * breaches. That trades a false skip for a false refusal. The first-parent walk reads only the lane's
- * own commits. Its cost: an edit made only inside a merge commit's conflict resolution is not
- * counted on a merged branch. The same walk is what the private workspace close measures gate 7 with.
+ * breaches. That trades a false skip for a false refusal. The cost of reading landings instead: an
+ * edit made only inside the merge that landed the branch on main is not counted against its scope.
  *
  * @param {{recordedBase?:string|null, mergeBase?:string|null, branchTip?:string|null}} p
  * @returns {{method:'diff'|'walk'|'none', from:string|null, note:string}}

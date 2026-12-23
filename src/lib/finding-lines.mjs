@@ -57,8 +57,9 @@ export function isOwnerToken(value) {
 // to type deliberately is the point: it is what separates a raised problem from a paragraph.
 //
 // Markup around the marker does not make it prose: a bold `**FINDING:**`, or one in a numbered list,
-// was typed just as deliberately, and until it was read here it passed the gate with no fix at all.
-const FINDING_RE = /^\s*(?:(?:[-*+]|\d+[.)])\s*)?[*_`]*FINDING[*_`]*:[*_`]*\s*(.*)$/;
+// was typed just as deliberately, and until it was read here it passed the gate with no fix at all. A
+// `FINDING:` in code quotes is the marker being talked about, and is not one.
+const FINDING_RE = /^\s*(?:(?:[-*+]|\d+[.)])\s*)?(?:\*\*|__|\*|_)?FINDING(?:\*\*|__|\*|_)?:\s*(.*)$/;
 const SIZES = ['small', 'medium', 'large'];
 
 /**
@@ -71,7 +72,8 @@ const SIZES = ['small', 'medium', 'large'];
 export function parseFindingLine(raw) {
   const m = String(raw ?? '').match(FINDING_RE);
   if (!m) return null;
-  const parts = m[1].split('|').map((s) => s.trim());
+  // The bold around a field, or around the whole line, is not part of its value.
+  const parts = m[1].split('|').map((s) => s.replace(/\*\*|__/g, '').trim());
   const what = parts[0] || '';
   let fix = null;
   let size = null;
@@ -97,7 +99,7 @@ export function parseFindingLine(raw) {
 export function parseFindingLines(text) {
   const complete = [];
   const incomplete = [];
-  for (const raw of String(text ?? '').split('\n')) {
+  for (const raw of String(text ?? '').split(/\r?\n/)) {
     const parsed = parseFindingLine(raw);
     if (!parsed) continue;
     (parsed.ok ? complete : incomplete).push(parsed);

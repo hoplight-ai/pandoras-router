@@ -146,7 +146,7 @@ T('RED-PROOF lanes: a path through a linked directory is the file it points at',
 
 // ---------------------------------------------------------------- bad input to alloc
 const alloc = (root, ...args) =>
-  spawnSync(process.execPath, [ROUTER, 'alloc', ...args], { env: { ...process.env, PANDORAS_ROOT: root }, encoding: 'utf8' });
+  spawnSync(process.execPath, [ROUTER, 'alloc', ...args], { env: { ...process.env, PANDORAS_ROOT: root }, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
 
 T('RED-PROOF alloc: a --limit that is not a positive whole number is refused, not read as some other limit', () => withWorkspace((root) => {
   brief(root, 'Web-PAGE2-Edit.md', 'web', '`src/a.ts`');
@@ -221,6 +221,29 @@ T('RED-PROOF alloc: the verify line on the card says what the close will do, for
   // The string form applies no novelty rule (docs/LIVENESS.md), so the card may not promise a refusal.
   assert.doesNotMatch(verifyLineFor('string'), /REFUSES/);
   assert.match(verifyLineFor('string'), /liveness/);
+}));
+
+T('RED-PROOF alloc: --json on a long board arrives whole through a pipe', () => withWorkspace((root) => {
+  // The process exited before its output had drained, so the reader got the first few hundred
+  // kilobytes of a JSON document and exit code 0.
+  for (let i = 0; i < 700; i++) brief(root, `Web-LONG${i}-${'x'.repeat(60)}.md`, 'web', '`src/a.ts`');
+  const r = alloc(root, '--json', '--limit', '999');
+  assert.equal(r.status, 0);
+  let cards = null;
+  try { cards = JSON.parse(r.stdout).cards.length; } catch { /* cut short */ }
+  assert.equal(cards, 700, `${r.stdout.length} bytes arrived and they do not parse`);
+}));
+
+T('RED-PROOF alloc: a brief whose filename has a space or other odd characters gets a branch git will create', () => withWorkspace((root) => {
+  // The card said FIRE NOW, and `open` failed on the branch name after it had written the claim.
+  for (const name of ['Fix login bug.md', 'web~cache-notes.md', 'Two..dots-here.md', 'Web-CEILING1-Raise-It.md']) {
+    brief(root, name, 'web', '`src/a.ts`');
+    const { branch, checkout } = cardFor(root, name);
+    const git = spawnSync('git', ['check-ref-format', '--branch', branch], { encoding: 'utf8' });
+    assert.equal(git.status, 0, `${name}: git refuses the branch "${branch}"`);
+    assert.doesNotMatch(checkout, /\s/, `${name}: the printed commands name the checkout "${checkout}" unquoted`);
+  }
+  assert.equal(cardFor(root, 'Web-CEILING1-Raise-It.md').branch, 'ceiling1-raise-it', 'an ordinary name derives exactly what it always did');
 }));
 
 // ---------------------------------------------------------------- run

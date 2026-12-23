@@ -108,9 +108,8 @@ a signal or unable to start is also `skip`.
 
 The driver runs the string form's simplest shape when the verify column says `string`. If the
 liveness row's `expect` is set, the body must contain it; if `expect` is `-`, a 200 alone passes,
-because that is what the policy asked for. A `--proof` that is only whitespace is `skip`, since every
-page carries it.
-Either way the yes carries the best-effort caveat. The driver applies no novelty rule: a string
+because that is what the policy asked for. A `--proof` that is only whitespace is refused before any
+gate runs, since every page carries it. Either way the yes carries the best-effort caveat. The driver applies no novelty rule: a string
 that was already on main passes if it is served.
 
 The library's `proofStringNovel` is the rule reviewers asked about. It refuses a proof string

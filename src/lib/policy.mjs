@@ -174,9 +174,11 @@ export function loadPolicy(root) {
       if (!e.path) throw new Error(`policy: exclusive table has a row for "${e.repo}" with no path`);
       // Two paths in one cell would be read as one path that matches nothing, and neither would be held.
       // A space alone does not make two: `docs/Meeting notes.md` is one file. Two words that each have
-      // a slash are read as two paths, and a folder with a space in its name is held by naming its parent.
-      if (/[`,;<]/.test(e.path) || e.path.split(/\s+/).filter((w) => w.includes('/')).length > 1)
-        throw new Error(`policy: exclusive table has a row for "${e.repo}" with path "${e.path}"; write one path per row (for one path with a space in a folder name, name the folder above it)`);
+      // a slash, or that each end in a file extension, are read as two paths, and one path that really is
+      // spelled that way is held by naming the folder above it.
+      const words = e.path.split(/\s+/);
+      if (/[`,;<]/.test(e.path) || [/\//, /\.[a-z]\w*$/i].some((like) => words.filter((w) => like.test(w)).length > 1))
+        throw new Error(`policy: exclusive table has a row for "${e.repo}" with path "${e.path}"; write one path per row (if this is one path with a space in it, name the folder above it)`);
       rec.exclusive.push(e.path);
     }
   }

@@ -157,6 +157,45 @@ T('H7: psql reads, and searching for the word psql, stay ungated', () => all('al
   'psql -c "select 1"', 'psql --host=h -c "select * from users where id = 1"', 'rg psql docs; rg alter src', 'psql -c "update users set a = 1 where id = 3"',
 ]));
 
+// ---------------------------------------------------------------- H11: abbreviations and digits
+T('RED-PROOF H11: git takes any unambiguous start of a long option, and each one is refused like the whole word', () => all('deny', bash, [
+  'git push --del origin x', 'git push origin --de x', 'git push --mir origin', 'git push --m origin', 'git push --prun origin', 'git push --pru origin',
+  'git branch --del x', 'git branch --d x', 'git reset --har', 'git reset --h HEAD~1', 'git pull --reb', 'git pull --rebas=merges origin main',
+  'rm --r --f build', 'rm --recurs build --forc',
+]));
+T('RED-PROOF H11: a digit in a cluster of short flags does not hide the force beside it', () => all('deny', bash, [
+  'git push -4f origin main', 'git push -f4 origin main', 'git push -6d origin old-branch', 'git pull -4r',
+]));
+T('H11: the options that only look like them stay ungated', () => all('allow', bash, [
+  'git push --dry-run origin main', 'git push --progress origin main', 'git push -4 origin main', 'git push origin my--demo', 'git branch --merged main',
+  'git reset --help', 'git pull --recurse-submodules', 'git pull -4', 'git fetch --prune', 'rm --force a.log',
+]));
+
+// ---------------------------------------------------------------- H12: what psql was given, and what is only beside it
+T('RED-PROOF H12: a search, a redirect or a file name beside a psql read is not a schema change', () => all('allow', bash, [
+  'psql -c "select * from t" | grep alter', 'psql -c "select * from pg_roles" > grant.txt', 'psql -f migrations/alter.sql', 'psql -U me -d app -f sql/drop.sql -v x=1',
+  'psql -c "select 1"; rg "alter table" src', "psql -c \"select 1\" | grep -i 'revoke all'", 'psql -c "select 1" && grep alter src/a.sql', 'psql -c "select 1" | grep "drop"',
+]));
+T('RED-PROOF H12: a here-string is read like a heredoc', () => all('deny', bash, [
+  'psql app <<< "alter table x add y int"', "psql app <<<'update users set a = 1'", 'psql <<<"create table t (id int)"',
+]));
+T('RED-PROOF H12: a wrapper before psql does not hide the statement it is handed', () => all('deny', bash, [
+  'sudo -u postgres psql <<EOF\nalter table x add y int;\nEOF', 'docker exec -i db psql -U p <<EOF\nupdate users set a = 1;\nEOF', 'timeout 5 psql app <<EOF\ncreate table t (id int);\nEOF',
+  'echo "alter table x add y int" | sudo -u postgres psql app', 'echo "alter table x add y int" | docker exec -i db psql',
+]));
+T('RED-PROOF H12: a quoted table name in a heredoc is still the table being changed', () => all('deny', bash, [
+  'psql app <<EOF\nupdate "Users" set a = 1;\nEOF', "psql app <<EOF\ndelete from users where 'a' = 'a';\nEOF", 'psql app <<EOF\ntruncate "Users";\nEOF',
+]));
+T('H12: a narrow change in a heredoc, and a document that mentions psql, stay ungated', () => all('allow', bash, [
+  "psql app <<'SQL'\nupdate t set a = 'x' where id = 2;\nSQL", 'psql app <<EOF\nselect * from "T" where "a" = "b";\nEOF', 'cat > db.md <<EOF\nUse psql here.\nNever alter table x by hand.\nEOF',
+]));
+T('RED-PROOF H12: a temporary table is gone with its session, so making one is not a schema change', () => all('allow', sql, [
+  'CREATE TEMP TABLE x AS SELECT 1', 'create temporary table x (a int)', 'SELECT 1; CREATE TEMP TABLE y (a int); SELECT * FROM y',
+]));
+T('H12: a table that is not temporary is still schema, whatever it is called', () => all('deny', sql, [
+  'CREATE TABLE temp (a int)', 'CREATE UNLOGGED TABLE t (a int)', 'CREATE TEMP TABLE y (a int); CREATE TABLE z (a int)', 'CREATE TEMP TABLE y (a int); DELETE FROM users',
+]));
+
 // ---------------------------------------------------------------- run
 let pass = 0;
 const fails = [];

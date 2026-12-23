@@ -163,6 +163,6 @@ function main() {
 // The real path on both sides: Node resolves a link for import.meta.url and leaves argv[1] as typed, so
 // a plain comparison made this file do nothing, and exit 0, when it was run through a linked directory.
 if (process.argv[1] && fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url))) {
-  // A LOCK_HELD refusal names the live holder; print that, not a stack that buries it.
-  try { main(); } catch (e) { console.error(['LOCK_HELD', 'REVERT_NOT_RECORDED'].includes(e?.code) ? e.message : String(e?.stack ?? e)); process.exit(1); }
+  // These refusals name the live holder, or the state file; print that, not a stack that buries it.
+  try { main(); } catch (e) { console.error(['LOCK_HELD', 'LOCK_NO_STATE', 'REVERT_NOT_RECORDED'].includes(e?.code) ? e.message : String(e?.stack ?? e)); process.exit(1); }
 }

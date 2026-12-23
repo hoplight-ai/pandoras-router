@@ -245,7 +245,7 @@ function main() {
 }
 
 try { main(); } catch (e) {
-  // A LOCK_HELD refusal names the live holder; print that, not a stack that buries it.
-  console.error(e?.code === 'LOCK_HELD' ? e.message : String(e?.stack ?? e));
+  // These refusals name the live holder, or the state file; print that, not a stack that buries it.
+  console.error(e?.code === 'LOCK_HELD' || e?.code === 'LOCK_NO_STATE' ? e.message : String(e?.stack ?? e));
   process.exit(1);
 }

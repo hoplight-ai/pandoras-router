@@ -452,8 +452,9 @@ if (process.argv[1] && real(process.argv[1]) === real(fileURLToPath(import.meta.
   try {
     main();
   } catch (e) {
-    // A live holder past the wait: the refusal names it, and a stack trace would bury that.
-    if (e?.code === 'LOCK_HELD') { console.error(e.message); process.exit(1); }
+    // A live holder past the wait, or a state file that cannot be read: the refusal names it, and a
+    // stack trace would bury that.
+    if (e?.code === 'LOCK_HELD' || e?.code === 'LOCK_NO_STATE') { console.error(e.message); process.exit(1); }
     // So would it a state file that refuses to load: those messages name the file, the row and the fix.
     if (/^(policy|prefixes|md-table): /.test(e?.message ?? '')) { console.error(`lane-alloc REFUSED\n  ${e.message}`); process.exit(1); }
     throw e;

@@ -691,6 +691,92 @@ T('merged: a lane landed by fast-forward, committed or rebased onto main, reads 
   }
 });
 
+T('merged: a conflicted merge of main into the lane does not make the neighbour\'s other files the lane\'s', () => {
+  withLane((w) => {
+    w.row.scope = 'app';
+    laneWork(w);
+    write(w.repo, 'api/two.txt', 'two, as a neighbour left it\n');
+    w.neighbour('app/one.txt', 'one, as a neighbour left it\n');
+    assert.throws(() => g(w.tree, ['merge', '-q', 'main']), 'premise: the merge conflicts');
+    write(w.tree, 'app/one.txt', 'one, both sides\n');
+    g(w.tree, ['add', '-A']);
+    g(w.tree, ['commit', '-q', '--no-edit']);
+    g(w.repo, ['merge', '-q', '--ff-only', BRANCH]);
+    w.neighbour('api/two.txt', 'two, edited again\n');
+    w.report();
+    const r = w.close();
+    mergedIs(r, 'yes', 'landed by fast-forward after a conflict');
+    assert.equal(r.gate('in-scope').value, 'yes', r.gate('in-scope').note);
+    w.neighbour('app/one.txt', 'one, as a neighbour left it\n');
+    mergedIs(w.close(), 'no', 'the resolution itself is gone from main');
+  });
+});
+
+T('merged: the reflog is read by what git wrote in it, not by words a commit subject may hold', () => {
+  withLane((w) => {
+    write(w.tree, 'app/one.txt', 'one, as the lane left it\n');
+    commit(w.tree, 'rebase (finish): refs/heads/x onto nothing in particular');
+    g(w.repo, ['merge', '-q', '--ff-only', BRANCH]);
+    w.report();
+    mergedIs(w.close(), 'yes', 'a commit whose subject talks about a rebase');
+    g(w.repo, ['revert', '--no-edit', 'HEAD']);
+    mergedIs(w.close(), 'no', 'and it is missed once reverted');
+  });
+});
+
+T('merged: a move of the branch the reflog does not explain is a skip on main\'s own line, never a pass', () => {
+  withLane((w) => {
+    laneWork(w, 'app/own.txt');
+    g(w.tree, ['checkout', '-q', '-b', 'sub']);
+    laneWork(w);
+    g(w.tree, ['checkout', '-q', BRANCH]);
+    g(w.tree, ['merge', '-q', '--ff-only', 'sub']);
+    g(w.repo, ['merge', '-q', '--ff-only', BRANCH]);
+    w.neighbour('app/one.txt', 'one, as main had it\n');
+    w.report();
+    const r = w.close();
+    assert.notEqual(r.gate('merged').value, 'yes', r.gate('merged').note);
+    notDone(r, 'a file that came in by fast-forward from a sub-branch is gone from main');
+  });
+});
+
+T('RED-PROOF merged: a pull brings in the lane\'s own work or main\'s, by what the branch follows', () => {
+  withLane((w) => {
+    const remote = path.join(w.ws, 'remote.git');
+    g(w.ws, ['init', '-q', '--bare', '-b', 'main', remote]);
+    g(w.repo, ['remote', 'add', 'origin', remote]);
+    g(w.repo, ['push', '-q', 'origin', 'main']);
+    laneWork(w, 'app/own.txt');
+    g(w.tree, ['push', '-q', '-u', 'origin', BRANCH]);
+    const tip = laneWork(w);
+    g(w.tree, ['push', '-q', 'origin', BRANCH]);
+    g(w.tree, ['reset', '-q', '--hard', 'HEAD^']);
+    // As if the last commit had been made in another checkout: this branch has never been at it.
+    const log = path.join(w.repo, '.git', 'logs', 'refs', 'heads', BRANCH);
+    fs.writeFileSync(log, fs.readFileSync(log, 'utf8').split('\n').filter((l) => !l.includes(tip)).join('\n'));
+    g(w.tree, ['pull', '-q', '--ff-only']);
+    g(w.repo, ['merge', '-q', '--ff-only', BRANCH]);
+    w.neighbour('app/one.txt', 'one, as main had it\n');
+    g(w.repo, ['push', '-q', 'origin', 'main']);
+    w.report();
+    const r = w.close();
+    assert.notEqual(r.gate('merged').value, 'yes', r.gate('merged').note);
+    notDone(r, 'the pulled commit is the lane\'s, and main no longer has its file');
+  });
+  withLane((w) => {
+    const remote = path.join(w.ws, 'remote.git');
+    g(w.ws, ['init', '-q', '--bare', '-b', 'main', remote]);
+    g(w.repo, ['remote', 'add', 'origin', remote]);
+    w.neighbour();
+    g(w.repo, ['push', '-q', 'origin', 'main']);
+    g(w.repo, ['fetch', '-q', 'origin']);
+    g(w.tree, ['branch', '-q', '-u', 'origin/main']);
+    g(w.tree, ['pull', '-q', '--ff-only']);
+    w.report();
+    mergedIs(w.close(), 'skip', 'the only commit pulled is a neighbour\'s');
+  });
+});
+
 T('RED-PROOF in-scope: a breach that came in through a sub-branch is a breach once landed', () => {
   withLane((w) => {
     w.row.scope = 'app';
@@ -749,7 +835,7 @@ T('RED-PROOF green: a worktree moved elsewhere does not make a repo with no buil
 });
 
 T('RED-PROOF green: a close whose own build changed tracked files, or files in scope, says so and how to undo it', () => {
-  for (const [rel, tracked] of [['app/dist.js', true], ['app/new.js', false]]) {
+  for (const { rel, tracked } of [{ rel: 'app/dist.js', tracked: true }, { rel: 'app/new.js', tracked: false }]) {
     withLane((w) => {
       w.row.scope = 'app package.json';
       write(w.tree, 'package.json', '{ "scripts": { "build": "node build.js" } }\n');

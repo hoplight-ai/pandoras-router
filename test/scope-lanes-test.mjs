@@ -1,0 +1,235 @@
+// scope-lanes-test.mjs — two lanes on one file, with every path spelled perfectly.
+//
+// The other scope suites hold the reader. These are the cases where both declarations were read
+// exactly right and the allocator still said FIRE NOW twice: it looked one lane's scope up under
+// another lane's name, it never compared a workspace-root lane with the repo that lane was writing
+// into, or it did not know two paths were one file on disk. Plus the bad input that made `alloc`
+// answer a different question from the one asked, or not answer at all.
+//
+// Everything here drives `gather()` (the read `alloc` and `open` share) or the real command line,
+// over a real workspace. It throws on failure rather than calling process.exit(), so the runner that
+// imports several of these files cannot mask a red with its own later exit call.
+
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { gather } from '../src/bin/lane-alloc.mjs';
+import { recordOpen, recordClose } from '../src/lib/lanes.mjs';
+import { appendClaim } from '../src/lib/claims.mjs';
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const EXAMPLES = path.join(HERE, '..', 'examples');
+const ROUTER = path.join(HERE, '..', 'src', 'bin', 'router.mjs');
+
+const tests = [];
+const T = (name, fn) => tests.push({ name, fn });
+
+/** A workspace with `web`, `api` and the root itself as targets, nine writers each. */
+function withWorkspace(fn) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pandoras-lanes-'));
+  try {
+    const lanes = path.join(root, '_handoffs', '_lanes');
+    fs.mkdirSync(lanes, { recursive: true });
+    for (const f of ['PREFIXES.md', 'CLAIMS.md', 'LANES.md']) fs.copyFileSync(path.join(EXAMPLES, f), path.join(lanes, f));
+    const row = (repo) => `| ${repo} | 1 | 9 | ${repo}-seat | - | none | none | - |`;
+    fs.writeFileSync(path.join(lanes, 'POLICY.md'), [
+      '<!-- table: repos -->', '',
+      '| repo | tier | writers | dispatch | port | deploy | verify | url |',
+      '|---|---|---|---|---|---|---|---|', row('web'), row('api'), row('root'), '',
+    ].join('\n'));
+    fs.mkdirSync(path.join(root, 'web'));
+    fn(root);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+}
+
+const brief = (root, name, repo, touches) =>
+  fs.writeFileSync(path.join(root, '_handoffs', name), `# x\n\n## RUN THIS IN\n\n- **Folder:** \`${repo}\`\n${touches === null ? '' : `- **Touches:** ${touches}\n`}`);
+
+/** What `open` writes for a card: the claim line and the OPEN row. */
+function opened(root, card) {
+  const stamp = new Date().toISOString();
+  appendClaim(root, { repo: card.repo, chat: `chat ${card.lane}`, stamp, session: card.session });
+  recordOpen(root, { lane: card.lane, repo: card.repo, report: card.report, scope: card.scope, session: card.session, stamp });
+}
+
+const cardFor = (root, name) => {
+  const c = gather({ root, limit: 99 }).cards.find((x) => x.brief === name);
+  assert.ok(c, `fixture: ${name} is carded`);
+  return c;
+};
+const firing = (root) => gather({ root, limit: 99 }).cards.filter((c) => !c.firesAfter).map((c) => c.brief);
+
+// ---------------------------------------------------------------- one lane id, two lanes
+T('RED-PROOF lanes: a lane id used in two repos cannot lend one repo the other repo\'s scope', () => withWorkspace((root) => {
+  // `Web-FIX1` and `Api-FIX1` are both lane `fix1`, with one session id between them. The scope of an
+  // open lane was looked up by session alone, so web's claim read as holding what api's lane declared.
+  brief(root, 'Web-FIX1-One.md', 'web', '`src/pool.ts`');
+  const web = cardFor(root, 'Web-FIX1-One.md');
+  opened(root, web);
+  opened(root, { ...web, repo: 'api', scope: ['docs'] });
+  brief(root, 'Web-NEXT2-Same-File.md', 'web', '`src/pool.ts`\n- **Priority:** 1');
+  assert.ok(cardFor(root, 'Web-NEXT2-Same-File.md').firesAfter, 'a second lane fires on src/pool.ts while the first is open on it');
+}));
+
+T('RED-PROOF lanes: two briefs that derive one lane id never both fire, in one repo or across two', () => {
+  // One id is one worktree, one branch prefix, one session and one ledger record. Whichever opened
+  // second replaced the first one's OPEN row, and closing either released both claims.
+  for (const other of ['web', 'api']) withWorkspace((root) => {
+    brief(root, 'Web-FIX1-One.md', 'web', '`src/a.ts`');
+    brief(root, 'More-FIX1-Two.md', other, '`src/b.ts`');
+    const now = firing(root);
+    assert.equal(now.length, 1, `both lane fix1 briefs say FIRE NOW (web and ${other}): ${now.join(', ')}`);
+    const first = cardFor(root, now[0]);
+    opened(root, first);
+    assert.deepEqual(firing(root), [], 'with fix1 open, neither brief may open a second fix1');
+  });
+});
+
+T('RED-PROOF lanes: an open `Touches: none` lane is not offered again while it runs', () => withWorkspace((root) => {
+  brief(root, 'Web-READ1-Audit.md', 'web', 'none');
+  assert.deepEqual(firing(root), ['Web-READ1-Audit.md']);
+  opened(root, cardFor(root, 'Web-READ1-Audit.md'));
+  assert.deepEqual(firing(root), [], 'the same brief says FIRE NOW again, so two sessions do one lane\'s work');
+}));
+
+T('lanes: once a lane has closed, its id no longer holds another repo\'s brief', () => withWorkspace((root) => {
+  brief(root, 'Web-ONE1-A.md', 'web', '`src/a.ts`');
+  const c = cardFor(root, 'Web-ONE1-A.md');
+  recordOpen(root, { lane: c.lane, repo: c.repo, report: c.report, scope: c.scope, session: c.session, stamp: new Date().toISOString() });
+  recordClose(root, { lane: c.lane, status: 'DONE', merged: 'yes', green: 'yes', live: 'yes', renamed: 'yes', reportFree: 'yes', stamp: new Date().toISOString() });
+  brief(root, 'Web-TWO2-B.md', 'web', '`src/a.ts`');
+  assert.equal(cardFor(root, 'Web-TWO2-B.md').firesAfter, null);
+}));
+
+// ---------------------------------------------------------------- the root and the repos inside it
+T('RED-PROOF lanes: a workspace-root lane and a repo lane serialize on the file both would write', () => {
+  const pairs = [['`web/src/a.ts`', '`src/a.ts`'], ['`web`', '`src/a.ts`'], ['`web/src`', null], ['`web/package.json`', '`package.json`']];
+  for (const [rootTouches, webTouches] of pairs) withWorkspace((root) => {
+    brief(root, 'Root-DESK1-Sweep.md', 'root', rootTouches);
+    brief(root, 'Web-PAGE2-Edit.md', 'web', webTouches);
+    const now = firing(root);
+    assert.equal(now.length, 1, `root ${rootTouches} and web ${webTouches}: both fire`);
+    // and whichever opened first still holds the file, read back from the ledger
+    for (const [first, second] of [['Root-DESK1-Sweep.md', 'Web-PAGE2-Edit.md'], ['Web-PAGE2-Edit.md', 'Root-DESK1-Sweep.md']]) {
+      const lanesDir = path.join(root, '_handoffs', '_lanes');
+      for (const f of ['CLAIMS.md', 'LANES.md']) fs.copyFileSync(path.join(EXAMPLES, f), path.join(lanesDir, f));
+      opened(root, cardFor(root, first));
+      assert.ok(cardFor(root, second).firesAfter, `${second} fires while ${first} is open on the same file`);
+    }
+  });
+});
+
+T('lanes: a root lane on the workspace\'s own files runs beside every repo', () => withWorkspace((root) => {
+  brief(root, 'Root-DESK1-Notes.md', 'root', '`notes/x.md`');
+  brief(root, 'Web-PAGE2-Edit.md', 'web', '`src/a.ts`');
+  brief(root, 'Api-PAGE3-Edit.md', 'api', '`src/a.ts`');
+  assert.equal(firing(root).length, 3);
+}));
+
+// ---------------------------------------------------------------- one file, two paths on disk
+T('RED-PROOF lanes: a path through a linked directory is the file it points at', () => withWorkspace((root) => {
+  const web = path.join(root, 'web');
+  fs.mkdirSync(path.join(web, 'lib'));
+  fs.mkdirSync(path.join(web, 'app'));
+  // `junction` is what Windows allows without extra rights; every other platform ignores the word.
+  fs.symlinkSync(path.join(web, 'lib'), path.join(web, 'app', 'shared'), 'junction');
+  brief(root, 'Web-LINK1-Through.md', 'web', '`app/shared/x.ts`');
+  brief(root, 'Web-LINK2-Direct.md', 'web', '`lib/x.ts`');
+  assert.equal(firing(root).length, 1, 'app/shared/x.ts is lib/x.ts on disk and both lanes fire');
+  assert.ok(cardFor(root, 'Web-LINK1-Through.md').scope.includes('app/shared/x.ts'), 'the declared path is still on the card');
+}));
+
+// ---------------------------------------------------------------- bad input to alloc
+const alloc = (root, ...args) =>
+  spawnSync(process.execPath, [ROUTER, 'alloc', ...args], { env: { ...process.env, PANDORAS_ROOT: root }, encoding: 'utf8' });
+
+T('RED-PROOF alloc: a --limit that is not a positive whole number is refused, not read as some other limit', () => withWorkspace((root) => {
+  brief(root, 'Web-PAGE2-Edit.md', 'web', '`src/a.ts`');
+  for (const bad of ['four', '0', '-1', '2.5']) {
+    const r = alloc(root, '--limit', bad);
+    assert.equal(r.status, 2, `--limit ${bad} exited ${r.status}`);
+    assert.match(r.stderr, /--limit/);
+  }
+  assert.equal(alloc(root, '--limit', '4').status, 0);
+}));
+
+T('RED-PROOF alloc: --limit, --as and --seat with no value are refused, never answered for somebody else', () => withWorkspace((root) => {
+  // `--seat --json` took `--json` for the seat and called every brief on the board somebody else's.
+  brief(root, 'Web-PAGE2-Edit.md', 'web', '`src/a.ts`');
+  for (const args of [['--seat', '--json'], ['--seat'], ['--as'], ['--as', '--strict'], ['--limit']]) {
+    const r = alloc(root, ...args);
+    assert.equal(r.status, 2, `alloc ${args.join(' ')} exited ${r.status}`);
+    assert.match(r.stderr, new RegExp(`${args[0]} needs a value`));
+  }
+  assert.equal(alloc(root, '--seat', 'web-seat').status, 0);
+}));
+
+T('RED-PROOF alloc: a dangling link on the bridge does not take the whole board down', () => {
+  // An editor's own lock file (`.#Web-PAGE2-Edit.md`) is exactly this: a link to nothing, ending in .md.
+  if (process.platform === 'win32') return; // creating a file link needs extra rights there
+  withWorkspace((root) => {
+    brief(root, 'Web-PAGE2-Edit.md', 'web', '`src/a.ts`');
+    fs.symlinkSync('someone@host.1234', path.join(root, '_handoffs', '.#Web-PAGE2-Edit.md'));
+    const r = alloc(root);
+    assert.equal(r.status, 0, `alloc exited ${r.status}: ${r.stderr.split('\n').find((l) => /Error/.test(l))}`);
+    assert.match(r.stdout, /FIRE NOW/);
+  });
+});
+
+T('RED-PROOF alloc: a policy that refuses to load is answered with its message, not a stack trace', () => withWorkspace((root) => {
+  const file = path.join(root, '_handoffs', '_lanes', 'POLICY.md');
+  const good = fs.readFileSync(file, 'utf8');
+  const cases = [[good.replace('| web | 1 | 9 |', '| web | 1 | none |'), /repo "web" has writers "none"/], ['no table here', /no <!-- table: repos -->/], [null, /POLICY\.md does not exist/]];
+  for (const [text, says] of cases) {
+    if (text === null) fs.rmSync(file); else fs.writeFileSync(file, text);
+    const r = alloc(root);
+    assert.equal(r.status, 1);
+    assert.match(r.stderr, says);
+    assert.doesNotMatch(r.stderr, /^\s+at /m, `a stack trace: ${r.stderr.split('\n').find((l) => /^\s+at /.test(l))}`);
+  }
+}));
+
+T('RED-PROOF alloc: started through a linked directory it still prints the board', () => withWorkspace((root) => {
+  brief(root, 'Web-PAGE2-Edit.md', 'web', '`src/a.ts`');
+  const link = path.join(root, 'tool');
+  fs.symlinkSync(path.dirname(path.dirname(path.dirname(ROUTER))), link, 'junction');
+  const r = spawnSync(process.execPath, [path.join(link, 'src', 'bin', 'lane-alloc.mjs')], { env: { ...process.env, PANDORAS_ROOT: root }, encoding: 'utf8' });
+  fs.unlinkSync(link); // before the workspace is swept, so no sweep can follow it into this checkout
+  assert.equal(r.status, 0);
+  assert.match(r.stdout, /FIRE NOW/, `printed ${JSON.stringify(r.stdout.slice(0, 60))} and exited 0`);
+}));
+
+T('RED-PROOF alloc: the verify line on the card says what the close will do, for the header and string forms', () => withWorkspace((root) => {
+  const file = path.join(root, '_handoffs', '_lanes', 'POLICY.md');
+  const good = fs.readFileSync(file, 'utf8');
+  brief(root, 'Web-PAGE2-Edit.md', 'web', '`src/a.ts`');
+  const verifyLineFor = (form) => {
+    fs.writeFileSync(file, good.replace('| web | 1 | 9 | web-seat | - | none | none | - |', `| web | 1 | 9 | web-seat | - | push | ${form} | https://web.example.com |`));
+    return alloc(root).stdout.split('\n').find((l) => /│ {2}verify/.test(l));
+  };
+  // A header-form repo IS probed. The card called it a repo with nothing deployed.
+  const header = verifyLineFor('header:/api/status:x-release');
+  assert.doesNotMatch(header, /no deployed surface/);
+  assert.match(header, /https:\/\/web\.example\.com\/api\/status/);
+  assert.match(header, /x-release/);
+  // The string form applies no novelty rule (docs/LIVENESS.md), so the card may not promise a refusal.
+  assert.doesNotMatch(verifyLineFor('string'), /REFUSES/);
+  assert.match(verifyLineFor('string'), /liveness/);
+}));
+
+// ---------------------------------------------------------------- run
+let pass = 0;
+const fails = [];
+for (const t of tests) {
+  try { t.fn(); pass++; } catch (e) { fails.push({ name: t.name, message: e.message }); }
+}
+for (const f of fails) console.log(`FAIL  ${f.name}\n      ${String(f.message).split('\n')[0]}`);
+const redProof = tests.filter((t) => t.name.startsWith('RED-PROOF')).length;
+console.log(`SCOPE LANE ASSERTIONS  ${pass}/${tests.length} pass, ${fails.length} fail`);
+console.log(`  ${redProof} of them are RED-PROOF: each once put two lanes on one file, or answered a mistyped alloc as though it were a different one.`);
+if (fails.length) throw new Error(`scope-lanes-test.mjs: ${fails.length}/${tests.length} assertion(s) failed — see FAIL lines above.`);

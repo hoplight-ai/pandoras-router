@@ -39,7 +39,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 // Imported, never restated: ORPHANED is STALE-CLAIM one layer up and the two must not drift.
 import { CLAIM_ACTIVE_HOURS, cellText, typed } from './claims.mjs';
-import { withLock, writeStateFile } from './lock.mjs';
+import { withLock, readStateFile, writeStateFile } from './lock.mjs';
 
 export function lanesFile(root) {
   return path.join(root, '_handoffs', '_lanes', 'LANES.md');
@@ -63,12 +63,6 @@ const HEADER = `# LANES — append-only ledger of every lane this router opened 
 # lines parse unchanged and read as '-'.
 `;
 
-function ensure(root) {
-  const file = lanesFile(root);
-  if (!fs.existsSync(file)) writeStateFile(root, file, HEADER);
-  return file;
-}
-
 /**
  * Append one record. UNDER THE STATE LOCK, and atomically (CONC1, 2026-09-14).
  *
@@ -84,9 +78,9 @@ function ensure(root) {
  */
 export function append(root, fields) {
   return withLock(root, () => {
-    const file = ensure(root);
+    const file = lanesFile(root);
     const line = fields.map(cellText).join(' | ');
-    const before = fs.readFileSync(file, 'utf8');
+    const before = readStateFile(file) ?? HEADER; // the first record starts the file
     writeStateFile(root, file, before.endsWith('\n') ? `${before}${line}\n` : `${before}\n${line}\n`);
     return line;
   });
@@ -186,8 +180,7 @@ export function recordClose(root, r) {
 
 export function readLanes(root) {
   const file = lanesFile(root);
-  if (!fs.existsSync(file)) return [];
-  return parseLanes(fs.readFileSync(file, 'utf8'));
+  return parseLanes(readStateFile(file) ?? '');
 }
 
 export function parseLanes(text) {

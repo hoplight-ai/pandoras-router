@@ -85,7 +85,7 @@ export const WAIT_MS = 60_000;
 /** Between polls. Jittered so two waiters do not retry in lockstep forever. */
 const POLL_MS = 20;
 
-/** How long a holder keeps re-reading its own lock when the file is there and will not open. */
+/** How long a holder keeps trying its own lock, or a state file, when the file is there and will not open. */
 const OWN_READ_MS = 2000;
 
 /**
@@ -345,6 +345,37 @@ export function holdsLock(root) {
   return Boolean(mine) && readHolder(lockPath(root), OWN_READ_MS)?.holder?.nonce === mine.nonce;
 }
 
+/** One file-system call on a state file, tried again while it fails the way a create can (see RETRYABLE_CREATE_CODES). */
+function patiently(call) {
+  const deadline = Date.now() + OWN_READ_MS;
+  for (;;) {
+    try { return call(); } catch (e) {
+      if (!RETRYABLE_CREATE_CODES.has(e.code) || Date.now() >= deadline) throw e;
+    }
+    sleepSync(POLL_MS);
+  }
+}
+
+/** A state file that could not be read or written, as a refusal every caller already prints by name. */
+function stateError(message) {
+  const e = /** @type {LockError} */ (new Error(message));
+  e.code = 'LOCK_NO_STATE';
+  return e;
+}
+
+/**
+ * A state file's text, or null when it does not exist, and only then. `existsSync` answers false for a
+ * file it could not look at too, and an append that believed it wrote a new ledger over the old one.
+ */
+export function readStateFile(file) {
+  try {
+    return patiently(() => fs.readFileSync(file, 'utf8'));
+  } catch (e) {
+    if (e.code === 'ENOENT') return null;
+    throw stateError(`state REFUSED — ${file} could not be read: ${e.message}.`);
+  }
+}
+
 /**
  * Replace a state file's whole content, atomically, and only while holding the lock.
  *
@@ -375,10 +406,10 @@ export function writeStateFile(root, file, text) {
   const r = replaceFromIndex({
     files: [file],
     readStaged: () => Buffer.from(text, 'utf8'),
-    statTarget: (f) => { try { return fs.statSync(f); } catch (e) { if (e.code === 'ENOENT') return null; throw e; } },
-    writeTmp: (tmp, bytes, mode) => fs.writeFileSync(tmp, bytes, { mode }),
-    rename: (tmp, f) => fs.renameSync(tmp, f),
+    statTarget: (f) => { try { return patiently(() => fs.statSync(f)); } catch (e) { if (e.code === 'ENOENT') return null; throw e; } },
+    writeTmp: (tmp, bytes, mode) => patiently(() => fs.writeFileSync(tmp, bytes, { mode })),
+    rename: (tmp, f) => patiently(() => fs.renameSync(tmp, f)),
     unlink: (tmp) => fs.unlinkSync(tmp),
   });
-  if (!r.ok) throw new Error(`writeStateFile: ${r.why}`);
+  if (!r.ok) throw stateError(`state REFUSED — ${file} could not be written and is as it was. ${r.why}`);
 }

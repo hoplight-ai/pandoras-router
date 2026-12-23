@@ -18,9 +18,8 @@
 // here", producing a WAIT on repos nobody was building in. A sweep that declares itself gets its
 // commits explained instead of counted.
 
-import fs from 'node:fs';
 import path from 'node:path';
-import { withLock, writeStateFile } from './lock.mjs';
+import { withLock, readStateFile, writeStateFile } from './lock.mjs';
 
 // ---------------------------------------------------------------------------------------------
 // FIX 4 OF Ops BETA2 — "make the fourth field session-unique" — IS DEFERRED, WITH THE REASON.
@@ -108,8 +107,9 @@ export function claimsFile(root) {
 
 export function readClaims(root, now = Date.now()) {
   const file = claimsFile(root);
-  if (!fs.existsSync(file)) return { rows: [], missing: true, file };
-  return { ...parseClaims(fs.readFileSync(file, 'utf8'), now), missing: false, file };
+  const text = readStateFile(file);
+  if (text === null) return { rows: [], missing: true, file };
+  return { ...parseClaims(text, now), missing: false, file };
 }
 
 export function parseClaims(text, now = Date.now()) {
@@ -192,14 +192,14 @@ export function sameLaneTwice(rows, repo) {
 export function appendToClaims(root, block) {
   return withLock(root, () => {
     const file = claimsFile(root);
-    if (!fs.existsSync(file)) {
+    const before = readStateFile(file);
+    if (before === null) {
       // Not created here. The file is the only record of who is writing where, so its absence is a
       // workspace to put right, never an empty board to start writing on.
       const e = /** @type {Error & {code?:string}} */ (new Error(`claim REFUSED — ${file} does not exist, so nobody's claim can be read or written. Copy examples/CLAIMS.md there. Nothing was written.`));
       e.code = 'LOCK_NO_STATE';
       throw e;
     }
-    const before = fs.readFileSync(file, 'utf8');
     writeStateFile(root, file, before.endsWith('\n') ? `${before}${block}\n` : `${before}\n${block}\n`);
   });
 }
@@ -229,7 +229,7 @@ export function appendClaim(root, { repo, chat, stamp, session, note = null }) {
 export function rewriteClaims(root, transform) {
   return withLock(root, () => {
     const file = claimsFile(root);
-    const before = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : ''; // no file, nothing to release
+    const before = readStateFile(file) ?? ''; // no file, nothing to release
     const out = transform(before);
     if (out.text !== before) writeStateFile(root, file, out.text);
     return out;

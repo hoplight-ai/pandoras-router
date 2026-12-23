@@ -450,12 +450,22 @@ function main() {
       repo: card.repo, chat, stamp, session,
       note: p.resume.resume ? `RESUMED ${stamp} by lane-open — ${p.resume.why}` : null,
     });
-    const ledgerLine = recordOpen(ROOT, {
-      lane: card.lane, repo: card.repo,
-      branch: p.resume.resume ? p.ledgerBranch : plan_.branch,
-      worktree: p.resume.resume ? p.ledgerWorktree : plan_.worktree,
-      port: p.port, report: card.report, scope: card.scope, session, stamp, base: baseSha,
-    });
+    let ledgerLine;
+    try {
+      ledgerLine = recordOpen(ROOT, {
+        lane: card.lane, repo: card.repo,
+        branch: p.resume.resume ? p.ledgerBranch : plan_.branch,
+        worktree: p.resume.resume ? p.ledgerWorktree : plan_.worktree,
+        port: p.port, report: card.report, scope: card.scope, session, stamp, base: baseSha,
+      });
+    } catch (e) {
+      // A claim with no OPEN row holds the whole repo, this lane's own retry included, so it goes back.
+      let claimed = 'The claim written a moment before was released (commented, in CLAIMS.md), so nothing is held.';
+      try { releaseClaim(ROOT, session); } catch (again) {
+        claimed = `The claim written a moment before could not be released either (${String(again.message).split('\n')[0]}).\n  It holds ${card.repo} until it is: pandoras-router claim release --id ${typed(session)}`;
+      }
+      return { refusal: `the lane was not opened: its OPEN row could not be recorded.\n  ${e.message}\n  ${claimed}` };
+    }
     if (p.resume.resume) recordNote(ROOT, card.lane, `RESUME: reopened on the existing checkout ${p.ledgerWorktree} — ${p.resume.why}`);
     if (freshCard.firesAfter) recordNote(ROOT, card.lane, `OVERRIDE --queued: opened while queued behind ${freshCard.firesAfter}`);
 

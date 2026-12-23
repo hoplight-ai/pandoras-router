@@ -16,7 +16,7 @@
 // undoing a lane is one command: `git revert -m 1 <merge>`.
 
 import path from 'node:path';
-import { typed } from './claims.mjs';
+import { shellActive, typed } from './claims.mjs';
 
 /**
  * Merge commits are usually exempt from a commit-label convention, on the grounds that git writes
@@ -26,17 +26,34 @@ import { typed } from './claims.mjs';
  */
 const short = (sha) => String(sha ?? '').slice(0, 8);
 
+/** From where the reader is standing, with the forward slashes git takes on every OS. */
+const fromHere = (dir, cwd) => (path.relative(cwd, dir) || '.').split(path.sep).join('/');
+
 /**
  * A directory as it belongs in a printed command: relative to where the reader is standing, because
  * with $PANDORAS_ROOT set that need not be the workspace root, and quoted when it holds a character a
  * shell would split on. A path that quotes do not make safe is left out of the command (see `typed`),
- * and the caller prints it beside. Git takes forward slashes on every OS.
+ * and `pathNotice` is what the caller prints above it.
  *
  * @param {string} dir   absolute
  * @param {string} [cwd]
  */
 export function commandPath(dir, cwd = process.cwd()) {
-  return typed((path.relative(cwd, dir) || '.').split(path.sep).join('/'));
+  return typed(fromHere(dir, cwd));
+}
+
+/**
+ * The line that names a directory `commandPath` had to leave out, or null when it left out nothing.
+ * Both ask about the same text: judged raw, the separator Windows uses reads as an unsafe character.
+ *
+ * @param {string} what  how to call it, "the repository"
+ * @param {string} dir   absolute
+ * @param {string} [cwd]
+ */
+export function pathNotice(what, dir, cwd = process.cwd()) {
+  return shellActive(fromHere(dir, cwd))
+    ? `${what} is at ${dir}; its path holds a character quotes do not make safe, so the commands below leave it out`
+    : null;
 }
 
 /**

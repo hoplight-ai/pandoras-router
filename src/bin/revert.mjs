@@ -31,9 +31,9 @@ import { spawnSync as nodeSpawnSync } from 'node:child_process';
 import { readLanes, recordRevert } from '../lib/lanes.mjs';
 import { git, repoDirFor, isRepo, branchOf, dirtyCount } from '../lib/gitread.mjs';
 import { planRevert, repoStateRefusal, mergeShapeRefusal, revertArgs } from '../lib/revert.mjs';
-import { argRefusal, commandPath } from '../lib/land.mjs';
+import { argRefusal, commandPath, pathNotice } from '../lib/land.mjs';
 import { withLock } from '../lib/lock.mjs';
-import { cellText, shellActive } from '../lib/claims.mjs';
+import { cellText } from '../lib/claims.mjs';
 
 /**
  * The whole command, run under the state lock: the revert and its REVERT record are one step, so a
@@ -82,7 +82,8 @@ function revertLane({ root, lane, dryRun, who, spawnSync }) {
 
   const args = revertArgs(plan.merge);
   const at = commandPath(repoDir);
-  if (shellActive(path.relative(process.cwd(), repoDir))) console.log(`the repository is at ${repoDir}; its path holds a character quotes do not make safe, so the commands below leave it out`);
+  const notice = pathNotice('the repository', repoDir);
+  if (notice) console.log(notice);
   console.log(`revert — lane ${plan.lane}   (${plan.repo}, reversing merge ${plan.merge.slice(0, 12)})`);
   console.log(`  brief    ${plan.brief ?? '(none recorded)'}`);
   console.log(`  report   ${plan.report ?? '(none recorded)'}`);

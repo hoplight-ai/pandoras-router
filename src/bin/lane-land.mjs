@@ -36,9 +36,9 @@ import { git, repoDirFor, isRepo, headSha, branchOf, dirtyCount } from '../lib/g
 import { loadPolicy, repoPolicy } from '../lib/policy.mjs';
 import { loadPrefixes, classify } from '../lib/prefixes.mjs';
 import { briefMatchesLane, isBranchless } from '../lib/close.mjs';
-import { landMessage, landRefusal, recordRefusal, argRefusal, commandPath } from '../lib/land.mjs';
+import { landMessage, landRefusal, recordRefusal, argRefusal, commandPath, pathNotice } from '../lib/land.mjs';
 import { withLock } from '../lib/lock.mjs';
-import { shellActive, typed } from '../lib/claims.mjs';
+import { typed } from '../lib/claims.mjs';
 
 // THE WORKSPACE ROOT is the directory holding `_handoffs/` and your repos. It is NEVER the
 // package's own install location, so it comes from $PANDORAS_ROOT or the current directory.
@@ -94,7 +94,8 @@ function main() {
   // the branch's name would be landed in its place.
   const tip = git(repoDir, ['rev-parse', '--verify', '--quiet', `refs/heads/${rec.branch}`]);
   const at = commandPath(repoDir);
-  if (shellActive(path.relative(process.cwd(), repoDir))) console.log(`the repository is at ${repoDir}; its path holds a character quotes do not make safe, so the commands below leave it out`);
+  const notice = pathNotice('the repository', repoDir);
+  if (notice) console.log(notice);
 
   // --record: the merge already happened by hand. Verify the sha is a merge on main that contains the
   // branch tip, then write the ledger link. Nothing else is touched.
@@ -150,9 +151,12 @@ function main() {
     process.exit(2);
   }
   const worktree = commandPath(path.join(ROOT, rec.worktree));
+  // Printed straight above a message that sends the reader there, so the path named last is the one it means.
+  const worktreeNotice = pathNotice('the lane worktree', path.join(ROOT, rec.worktree));
   const refuseUnless = () => {
     const refusal = landRefusal({ branchless: false, onMain: branchOf(repoDir) === 'main', dirty: dirtyCount(repoDir), alreadyContained: inside(tip, 'main'), containsMain: inside(BASE, tip), repo: rec.repo, branch: rec.branch, worktree, base: BASE });
     if (!refusal.ok) {
+      if (worktreeNotice && refusal.why?.includes(worktree)) console.error(worktreeNotice);
       console.error(`REFUSED: ${refusal.why}`);
       process.exit(2);
     }
@@ -203,6 +207,7 @@ function main() {
     if (merged.error || merged.status !== 0) {
       git(repoDir, ['merge', '--abort']);
       const said = (merged.stderr || merged.stdout || String(merged.error?.message ?? '')).trim();
+      if (worktreeNotice) console.error(worktreeNotice);
       console.error(`MERGE FAILED and was aborted; ${rec.repo}'s main is back where it was. Git said:\n${said.replace(/^/gm, '    ')}\nIf that is a conflict, the lane did not bring main in cleanly — resolve it IN THE LANE WORKTREE (git -C ${worktree} merge ${BASE}), build green there, then land again.`);
       process.exit(1);
     }

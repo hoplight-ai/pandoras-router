@@ -109,8 +109,9 @@ function laneHasClaim(lane, claims) {
 
 /**
  * ORPHANED LANES — an open lane whose worktree directory is gone, whose branch no longer exists,
- * whose declared report already landed on the bridge, or whose OPEN record has outlived
- * CLAIM_ACTIVE_HOURS with no CLOSE (all four decided by `orphanVerdict`, printed verbatim), PLUS
+ * or whose OPEN record has outlived CLAIM_ACTIVE_HOURS with no CLOSE (all three decided by
+ * `orphanVerdict`, printed verbatim; a filed report alone stopped being one of them on 2026-09-15),
+ * PLUS
  * one more case that function does not cover: an OPEN lane holding no claim in CLAIMS.md at all.
  * A lane can lose its claim (released by hand, or never written) while its LANES.md record still
  * reads OPEN, and that is exactly as orphaned as a missing worktree — nobody is holding the repo

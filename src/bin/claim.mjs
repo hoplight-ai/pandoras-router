@@ -256,5 +256,7 @@ try {
 } catch (e) {
   // A lock held by a live process past the wait: print the refusal, which names the holder, not a stack.
   if (e?.code === 'LOCK_HELD' || e?.code === 'LOCK_NO_STATE') die([e.message]);
+  // The same for a policy file that refuses to load: its message already says which row and why.
+  if (/^(policy|md-table): /.test(e?.message)) die([`claim ${verb} REFUSED`, `  ${e.message}`, '  Run: pandoras-router check']);
   throw e;
 }

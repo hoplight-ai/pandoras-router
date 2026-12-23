@@ -563,12 +563,17 @@ function main() {
   }
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+// Both sides with links resolved: Node resolves them in import.meta.url and not in argv[1], so
+// started through a linked directory this compared unequal, and open printed nothing and exited 0.
+const real = (p) => { try { return fs.realpathSync.native(p); } catch { return path.resolve(p); } };
+if (process.argv[1] && real(process.argv[1]) === real(fileURLToPath(import.meta.url))) {
   try {
     main();
   } catch (e) {
     // A live holder past the wait: the refusal names it, and a stack trace would bury that.
     if (e?.code === 'LOCK_HELD' || e?.code === 'LOCK_NO_STATE') die(e.message);
+    // Nor for a workspace table that refuses to load: its message already says which row and why.
+    if (/^(policy|prefixes|md-table): /.test(e?.message)) die(`${e.message}\n  Run: pandoras-router check`);
     throw e;
   }
 }

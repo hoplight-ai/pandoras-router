@@ -38,7 +38,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 // Imported, never restated: ORPHANED is STALE-CLAIM one layer up and the two must not drift.
-import { CLAIM_ACTIVE_HOURS } from './claims.mjs';
+import { CLAIM_ACTIVE_HOURS, cellText } from './claims.mjs';
 import { withLock, writeStateFile } from './lock.mjs';
 
 export function lanesFile(root) {
@@ -78,11 +78,14 @@ function ensure(root) {
  * one locked section, and the write is a temporary sibling renamed over the ledger, so no reader sees
  * a half-written file. Re-entrant: a caller already holding the lock (lane-open's compare-and-set,
  * the close's CLOSE-and-release) appends inside its own section.
+ *
+ * Every field goes through `cellText`, so a `|` or a line break inside one (a build error quoted in a
+ * CLOSE reason, say) cannot shift the columns after it or start a record of its own.
  */
 export function append(root, fields) {
   return withLock(root, () => {
     const file = ensure(root);
-    const line = fields.map((f) => String(f ?? '')).join(' | ');
+    const line = fields.map(cellText).join(' | ');
     const before = fs.readFileSync(file, 'utf8');
     writeStateFile(root, file, before.endsWith('\n') ? `${before}${line}\n` : `${before}\n${line}\n`);
     return line;
@@ -100,12 +103,21 @@ export function append(root, fields) {
  *
  * `-` is already this file's convention for an inapplicable field, and no OPEN row has ever carried
  * it in the scope position — counted 2026-08-24, awk over every OPEN row.
+ *
+ * PATHS ARE SEPARATED BY SPACES, SO A SPACE INSIDE A PATH IS PERCENT-ENCODED, with `|` and `%`
+ * itself. `docs/Release Notes.md` used to come back as two paths, `docs/Release` and `Notes.md`,
+ * neither of which overlaps the real file, so a second lane declaring it was opened beside the first.
+ * A file named `-` is encoded too, or it would read as "writes nothing". A path with none of these
+ * in it is written exactly as before.
  */
 export const SCOPE_NONE = '-';
-export const encodeScope = (scope) => ((scope ?? ['.']).length ? (scope ?? ['.']).join(' ') : SCOPE_NONE);
+const encodePath = (p) => (p === SCOPE_NONE ? '%2D' : String(p).replace(/[%|\s]/g, (c) => encodeURIComponent(c)));
+// A row written before the encoding can carry a bare `%`; what does not decode is left as it stands.
+const decodePath = (p) => { try { return decodeURIComponent(p); } catch { return p; } };
+export const encodeScope = (scope) => ((scope ?? ['.']).length ? (scope ?? ['.']).map(encodePath).join(' ') : SCOPE_NONE);
 export const decodeScope = (field) => {
   const parts = String(field ?? '').split(/\s+/).filter(Boolean);
-  return parts.length === 1 && parts[0] === SCOPE_NONE ? [] : parts;
+  return parts.length === 1 && parts[0] === SCOPE_NONE ? [] : parts.map(decodePath);
 };
 
 export function recordOpen(root, r) {

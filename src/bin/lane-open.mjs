@@ -38,9 +38,9 @@ import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { gather, decide } from './lane-alloc.mjs';
 import { git, isRepo, repoDirFor } from '../lib/gitread.mjs';
-import { appendClaim, releaseClaim } from '../lib/claims.mjs';
-import { recordOpen, recordNote, readLanes } from '../lib/lanes.mjs';
-import { laneOpenPlan, openRefusal, openCasVerdict, resumeVerdict, IN_PLACE } from '../lib/open.mjs';
+import { appendClaim, releaseClaim, cellText } from '../lib/claims.mjs';
+import { recordOpen, recordNote, readLanes, encodeScope } from '../lib/lanes.mjs';
+import { laneOpenPlan, openRefusal, openCasVerdict, resumeVerdict, readArgs, IN_PLACE } from '../lib/open.mjs';
 import { laneKey } from '../lib/lanes.mjs';
 import { withLock } from '../lib/lock.mjs';
 import { repoPolicy } from '../lib/policy.mjs';
@@ -111,11 +111,6 @@ function newestMtimeMin(dir, depth = 0) {
     } catch { /* unreadable entry: contributes nothing, stays unknown */ }
   }
   return newest;
-}
-
-function arg(args, name, dflt) {
-  const i = args.indexOf(name);
-  return i >= 0 && args[i + 1] ? args[i + 1] : dflt;
 }
 
 /**
@@ -285,13 +280,14 @@ function die(msg) {
 }
 
 function main() {
-  const args = process.argv.slice(2);
-  const brief = args.find((a) => !a.startsWith('--') && args[args.indexOf(a) - 1] !== '--chat');
-  const chat = arg(args, '--chat', null);
-  const dry = args.includes('--dry-run');
-  const allowQueued = args.includes('--queued');
-  const install = args.includes('--install');
-  if (!brief || !chat) {
+  const args = readArgs(process.argv.slice(2), { values: ['--chat'], switches: ['--dry-run', '--queued', '--install'] });
+  const brief = args.positional[0];
+  const chat = cellText(args.value['--chat']);
+  const dry = args.on.has('--dry-run');
+  const allowQueued = args.on.has('--queued');
+  const install = args.on.has('--install');
+  if (args.problem || !brief || !chat) {
+    if (args.problem) console.error(`lane-open REFUSED\n  ${args.problem}. Nothing was written.`);
     console.error('usage: pandoras-router open <brief-filename> --chat "<chat title>" [--dry-run] [--queued] [--install]');
     process.exit(2);
   }
@@ -390,7 +386,7 @@ function main() {
           ? `(no worktree — ${plan_.why})`
           : `git -C ${card.repo} worktree add -b ${card.branch} ../${card.checkout} ${baseRef}`,
       `CLAIMS.md  += ${card.repo} | ${chat} | ${stamp} | ${session}`,
-      `LANES.md   += OPEN | ${card.lane} | ${card.repo} | ${p.ledgerBranch} | ${p.ledgerWorktree} | ${p.port ?? '-'} | ${card.report} | ${card.scope.join(' ')} | ${session} | ${stamp} | ${baseSha ?? '-'}`,
+      `LANES.md   += OPEN | ${card.lane} | ${card.repo} | ${p.ledgerBranch} | ${p.ledgerWorktree} | ${p.port ?? '-'} | ${card.report} | ${encodeScope(card.scope)} | ${session} | ${stamp} | ${baseSha ?? '-'}`,
     ];
     console.log(`lane-open DRY RUN — nothing was written.\n${plan.map((x) => `  ${x}`).join('\n')}`);
     process.exit(0);

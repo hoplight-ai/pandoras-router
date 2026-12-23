@@ -204,6 +204,33 @@ export function openCasVerdict({ card, freshCard, queued }) {
   return { ok: false, why: freshCard.firesAfter, blockedBy: freshCard.blockedBy ?? null };
 }
 
+/**
+ * Read a command line strictly: `values` flags take the next argument, `switches` take none, and
+ * anything else beginning `--` is an error, as is a value flag with nothing after it.
+ *
+ * `open <brief> --chat X --dryrun` used to open the lane for real, `--chat --queued` opened one
+ * titled "--queued", and `claim take --as web repo-a` claimed `web`. A command that writes a lock on
+ * somebody's repo refuses what it cannot read.
+ *
+ * @param {string[]} args
+ * @param {{values?:string[], switches?:string[], positionals?:number}} spec  positionals: how many are allowed
+ * @returns {{positional:string[], value:Record<string,string>, on:Set<string>, problem:string|null}}
+ */
+export function readArgs(args, { values = [], switches = [], positionals = 1 }) {
+  const out = { positional: [], value: /** @type {Record<string,string>} */ ({}), on: new Set(), problem: null };
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (values.includes(a)) {
+      if (args[i + 1] === undefined || args[i + 1].startsWith('--')) out.problem ??= `${a} needs a value after it`;
+      else out.value[a] = args[++i];
+    } else if (switches.includes(a)) out.on.add(a);
+    else if (a.startsWith('--')) out.problem ??= `unknown flag ${a}`;
+    else out.positional.push(a);
+  }
+  if (out.positional.length > positionals) out.problem ??= `unexpected argument "${out.positional[positionals]}" (quote a title that has spaces in it)`;
+  return out;
+}
+
 export const IN_PLACE = 'in-place';
 export const WORKTREE = 'worktree';
 

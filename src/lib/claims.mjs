@@ -82,6 +82,13 @@ export const CLAIM_ADJUDICATION =
   'adjudicate: is the holder alive (ListAgents / session list), is its work merged, is its report on the bridge, '
   + 'does LANES.md carry a CLOSE? Dead on all four → release with a receipt naming which check you used.';
 
+/**
+ * One field of a pipe-separated record, made safe to sit in one. A `|` in a chat title shifted the
+ * timestamp out of its column, so the claim read as malformed and held nothing; a line break wrote a
+ * second record. `|` becomes `/`, which is what a ledger NOTE has always done with it.
+ */
+export const cellText = (v) => String(v ?? '').replace(/\s*[\r\n]+\s*/g, ' ').replace(/\|/g, '/').trim();
+
 export function claimsFile(root) {
   return path.join(root, '_handoffs', '_lanes', 'CLAIMS.md');
 }
@@ -179,12 +186,12 @@ export function appendToClaims(root, block) {
 
 /** Append one claim line. Append-only by design: the root folder is not a git repo. */
 export function appendClaim(root, { repo, chat, stamp, session, note = null }) {
-  const line = `${repo} | ${chat} | ${stamp} | ${session}`;
+  const line = [repo, chat, stamp, session].map(cellText).join(' | ');
   // An optional comment ABOVE the claim, for anything a reader needs that the four fields cannot
   // carry. Every hand-written release in this file's history left a paragraph explaining itself and
   // every tool-driven one left nothing; this is how a tool leaves one. It can never be re-parsed as
   // a claim — the parser skips `#` before it looks at anything else.
-  const block = note ? `# ${String(note).replace(/\n/g, ' ')}\n${line}` : line;
+  const block = note ? `# ${String(note).replace(/[\r\n]+/g, ' ')}\n${line}` : line;
   appendToClaims(root, block);
   return line;
 }

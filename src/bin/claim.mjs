@@ -34,19 +34,16 @@ import {
   appendToClaims,
   rewriteClaims,
   releaseClaim,
+  cellText,
   CLAIM_ACTIVE_HOURS,
 } from '../lib/claims.mjs';
+import { readArgs } from '../lib/open.mjs';
 import { withLock } from '../lib/lock.mjs';
 import { localDate } from '../lib/naming.mjs';
 
 // THE WORKSPACE ROOT is the directory holding `_handoffs/` and your repos. It is NEVER the
 // package's own install location, so it comes from $PANDORAS_ROOT or the current directory.
 const ROOT = path.resolve(process.env.PANDORAS_ROOT || process.cwd());
-
-function arg(args, name, dflt = null) {
-  const i = args.indexOf(name);
-  return i >= 0 && args[i + 1] && !args[i + 1].startsWith('--') ? args[i + 1] : dflt;
-}
 
 function die(lines) {
   for (const l of lines) console.error(l);
@@ -71,11 +68,13 @@ function directId(chat, now) {
 
 // ------------------------------------------------------------------ take
 
-function take(args) {
-  const repo = args.find((a) => !a.startsWith('--'));
-  const chat = arg(args, '--as');
-  const why = arg(args, '--why');
-  const idArg = arg(args, '--id');
+function take(argv) {
+  const args = readArgs(argv, { values: ['--as', '--why', '--id'] });
+  const repo = args.positional[0];
+  const chat = cellText(args.value['--as']);
+  // The reason is written on a comment line, where a `|` is only a character; a line break is not.
+  const why = String(args.value['--why'] ?? '').replace(/\s*[\r\n]+\s*/g, ' ').trim();
+  const idArg = cellText(args.value['--id']);
 
   if (!repo) die(['claim take REFUSED', '  no repo named.', '  usage: claim take <repo> --as "<chat title>" --why "<one line>"']);
   if (!chat) die(['claim take REFUSED', '  --as is required: the board prints this so a human knows who to ask.']);
@@ -88,6 +87,11 @@ function take(args) {
       '  hand-release becomes a guess.',
       '  usage: claim take <repo> --as "<chat title>" --why "<one line>"',
     ]);
+  }
+
+  // After the three above, which say what a missing --as or --why is for.
+  if (args.problem) {
+    die(['claim take REFUSED', `  ${args.problem}. Nothing was written.`, '  usage: claim take <repo> --as "<chat title>" --why "<one line>"']);
   }
 
   const policy = loadPolicy(ROOT);
@@ -127,7 +131,7 @@ function take(args) {
       return { refused: lines };
     }
 
-    const session = idArg ?? directId(chat, now);
+    const session = idArg || directId(chat, now);
     const stamp = now.toISOString().replace(/\.\d+Z$/, 'Z');
 
     // The comment block is the part that survives. A bare line with no reason is what produced the
@@ -159,8 +163,10 @@ function take(args) {
 
 // ------------------------------------------------------------------ release
 
-function release(args) {
-  const id = arg(args, '--id');
+function release(argv) {
+  const args = readArgs(argv, { values: ['--id'], positionals: 0 });
+  const id = cellText(args.value['--id']); // spelled the way `take` wrote it
+  if (args.problem && id) die(['claim release REFUSED', `  ${args.problem}. Nothing was released.`]);
   if (!id) die(['claim release REFUSED', '  --id is required.', '  usage: claim release --id <session id>']);
 
   // The release and the marker rewrite below are one locked section, so no take or open can land

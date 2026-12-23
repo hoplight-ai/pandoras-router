@@ -210,6 +210,7 @@ T('RED-PROOF failed worktree add: when git leaves a checkout behind, the refusal
     assert.ok(fs.existsSync(path.join(ws, 'web-alpha1')), 'premise: git made the checkout and then failed on the hook');
     assert.doesNotMatch(r.out, /stands with no checkout/, 'the checkout is standing right there');
     assert.match(r.out, /web-alpha1/);
+    assert.match(r.out, /pandoras-router close alpha1 --apply/, 'the command it says records the CLOSE has to be the one that writes');
   });
 });
 

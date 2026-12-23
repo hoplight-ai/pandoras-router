@@ -41,6 +41,13 @@ function cli(ws, ...args) {
 const file = (ws, name) => fs.readFileSync(path.join(ws, '_handoffs', '_lanes', name), 'utf8');
 const live = (ws) => readClaims(ws).rows.filter((c) => !c.malformed && !c.stale);
 
+/** The first command printed after `label`, split the way a shell splits it, ready to run as is. */
+function printedCommand(out, label) {
+  const line = out.slice(out.indexOf(label)).split('\n').find((l) => l.includes('pandoras-router '));
+  const words = line.slice(line.indexOf('pandoras-router ')).match(/"[^"]*"|\S+/g) ?? [];
+  return words.slice(1).map((w) => w.replace(/^"|"$/g, ''));
+}
+
 T('RED-PROOF title with a pipe: the claim still holds its repo, so a second lane on a one-writer repo is refused', () => {
   withWorkspace((ws) => {
     brief(ws, 'RepoA-ALPHA1-One.md', 'repo-a', '`src/a.ts`');
@@ -64,8 +71,7 @@ T('RED-PROOF text with a line break: a title or a reason cannot write a second c
 T('RED-PROOF an --id with a pipe in it can be released with the id the tool printed', () => {
   withWorkspace((ws) => {
     const out = cli(ws, 'claim', 'take', 'docs', '--as', 'Docs', '--why', 'x', '--id', 'docs | 1').out;
-    const printed = /claim release --id (.+)/.exec(out)[1].trim();
-    assert.equal(cli(ws, 'claim', 'release', '--id', printed).status, 0);
+    assert.equal(cli(ws, ...printedCommand(out, 'Release it')).status, 0);
     assert.deepEqual(live(ws), [], 'released');
   });
 });
@@ -160,6 +166,42 @@ T('RED-PROOF started through a linked directory, open still runs: it does not pr
     const r = spawnSync(process.execPath, [path.join(linked, 'bin', 'lane-open.mjs')], { cwd: ws, env: { ...process.env, PANDORAS_ROOT: ws }, encoding: 'utf8' });
     assert.match(r.stderr, /usage: pandoras-router open/, `exit ${r.status} and no output`);
     assert.equal(r.status, 2);
+  });
+});
+
+T('RED-PROOF open\'s last line: running the close command it prints closes the lane, also when the lane id has a space', () => {
+  for (const name of ['Docs-NOTE1-Tidy.md', 'Docs Tidy.md']) {
+    withWorkspace((ws) => {
+      brief(ws, name, 'docs', '`a.md`');
+      const opened = cli(ws, 'open', name, '--chat', 'Docs');
+      assert.equal(opened.status, 0, opened.out);
+      const cmd = printedCommand(opened.out, 'Close it with:');
+      const r = cli(ws, ...cmd);
+      assert.notEqual(readLanes(ws)[0].status, 'OPEN', `\`${cmd.join(' ')}\` left the lane open: ${r.out.trim().split('\n').pop()}`);
+      assert.deepEqual(live(ws), [], 'and its claim released');
+    });
+  }
+});
+
+T('RED-PROOF board: running the command it prints beside an orphaned lane closes that lane', () => {
+  // Two separate places build the command: a lane with no claim, and one past the active window.
+  for (const hoursAgo of [1, 13]) {
+    withWorkspace((ws) => {
+      const stamp = new Date(Date.now() - hoursAgo * 3_600_000).toISOString();
+      recordOpen(ws, { lane: 'note1', repo: 'docs', report: 'done-note1.md', scope: ['a.md'], session: 's', stamp });
+      const cmd = printedCommand(cli(ws, 'board').out, 'close it:');
+      cli(ws, ...cmd);
+      assert.notEqual(readLanes(ws)[0].status, 'OPEN', `\`${cmd.join(' ')}\` left the lane orphaned`);
+    });
+  }
+});
+
+T('RED-PROOF claim take: the release command it prints works as typed when the id has a space in it', () => {
+  withWorkspace((ws) => {
+    const out = cli(ws, 'claim', 'take', 'docs', '--as', 'Docs', '--why', 'x', '--id', 'docs one').out;
+    const r = cli(ws, ...printedCommand(out, 'Release it'));
+    assert.deepEqual(live(ws), [], `not released: ${r.out.trim()}`);
+    assert.doesNotMatch(file(ws, 'CLAIMS.md'), /# Release it with/, 'and the instruction above it is retired');
   });
 });
 

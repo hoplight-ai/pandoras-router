@@ -1185,6 +1185,11 @@ T('RED-PROOF merged: an integration branch that rewrote or dropped the lane\'s e
   const flows = {
     rewrote: (o) => o.through(() => o.main('app/one.txt', 'something else\n')),
     dropped: (o) => o.through(() => {}, '-X', 'ours'),
+    'resolved without it': (o) => o.through(() => {
+      write(o.repo, 'app/one.txt', 'neither side\n');
+      g(o.repo, ['add', '-A']);
+      g(o.repo, ['commit', '-q', '--amend', '--no-edit']);
+    }, '-X', 'ours'),
   };
   for (const [name, flow] of Object.entries(flows)) for (const recorded of [false, true]) routed((o) => {
     o.open();
@@ -1275,6 +1280,25 @@ T('RED-PROOF merged: a branch cut again after its first landing was taken back s
 });
 
 T('RED-PROOF merged: main putting a file back after a squash it had edited is named as unmeasured, never passed', () => {
+  // The same file, with more of the lane's work in it when the revert came in: the merge kept only the later half.
+  routed((o) => {
+    write(o.repo, 'app/list.txt', 'a\nb\nc\nd\ne\nf\ng\n');
+    commit(o.repo, 'a list');
+    o.open();
+    o.work('app/list.txt', 'a, the lane\nb\nc\nd\ne\nf\ng\n');
+    g(o.repo, ['merge', '-q', '--squash', o.branch]);
+    commit(o.repo, 'the lane, squashed');
+    g(o.tree, ['merge', '-q', '--no-edit', 'main']);
+    o.work('app/list.txt', 'a, the lane\nb\nc\nd\ne\nf\ng, the lane\n');
+    g(o.repo, ['revert', '--no-edit', 'HEAD']);
+    g(o.tree, ['merge', '-q', '--no-edit', 'main']);
+    o.must('land', 'docs2');
+    assert.equal(g(o.repo, ['show', 'main:app/list.txt']), 'a\nb\nc\nd\ne\nf\ng, the lane', 'premise: half of it is on main');
+    const r = o.close();
+    mergedIs(r, 'skip', 'half the file was taken back');
+    assert.match(r.gate('merged').note, /app\/list\.txt/);
+    notDone(r, 'half the lane\'s edit is not on main');
+  });
   routed((o) => {
     write(o.repo, 'app/list.txt', 'a\nb\nc\nd\ne\nf\ng\n');
     commit(o.repo, 'a list');

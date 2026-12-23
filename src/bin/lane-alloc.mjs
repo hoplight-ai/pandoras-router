@@ -197,6 +197,9 @@ export function decide(r, { lockRead = true } = {}) {
 
   const { cards, skipped, truncated } = allocate({
     briefs, policy, claims: claims.rows, repoState, existingReports, openLanes, orphanedLanes, limit, as, seat, date,
+    // Both spellings: a workspace reached through a symlink (macOS's own temp directory is one) can be
+    // quoted in a brief either way.
+    workspaceRoots: [...new Set([root, fs.realpathSync(root)])],
   });
   return { ...r, claims, openLanes, orphans, reportedUnlanded, cards, skipped, truncated };
 }

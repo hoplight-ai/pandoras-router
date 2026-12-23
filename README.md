@@ -120,8 +120,9 @@ directory containment on whole path segments, never as a string prefix and never
 lanes may run in one repo only when their declared scopes have zero intersection. Undeclared never
 means probably fine: a brief with no line owns its whole repository and serializes, `Touches: none`
 means the lane writes no repo file and its close fails by name if it writes one, and a scope that
-can't be compared exactly widens to the parent directory rather than narrowing, because widening
-costs a wait and narrowing costs somebody's work. 42 paths are exclusive in every repo with no
+can't be compared exactly widens to the parent directory, or to the whole repository when it can't
+be read as one path at all, rather than narrowing, because widening costs a wait and narrowing costs
+somebody's work. 42 paths are exclusive in every repo with no
 configuration: the common lockfiles and package manifests across Node, Rust, Go, Python, Ruby, PHP,
 the JVM, Swift, Dart and Elixir, the usual migrations directories and schema files, and the router's
 own state directory. A repo can add more but can't remove a built-in one.
@@ -252,7 +253,7 @@ Three more things are configuration rather than code, and each ships empty or ne
 | what | where | default |
 |---|---|---|
 | the workspace root's key in the repos table | `root` (see `src/lib/root.mjs`) | `root` |
-| the spellings a brief may use for the root, and the prefix stripped from quoted paths | `setRootAliases()` in `briefs.mjs`, `setWorkspacePrefixes()` in `scope.mjs` | none |
+| the spellings a brief may use for the root, and the prefix stripped from quoted paths | `setRootAliases()` in `briefs.mjs`, `setWorkspacePrefixes()` in `scope.mjs` | none, except the workspace's own absolute path, which is always read |
 | the model names a brief's `Model:` line may use | an optional `models` table in `POLICY.md`, columns `name` and `id` | empty, so every model line reads as unrecognised until you declare one |
 
 ## What this touches on your machine

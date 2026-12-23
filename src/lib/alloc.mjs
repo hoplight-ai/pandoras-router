@@ -36,8 +36,9 @@ import { laneIdFor, slugFor, branchFor, worktreeFor, sessionIdFor, reportFor, to
  * @param {string|null} [o.as]    this dispatch's name, for OWNED-ELSEWHERE
  * @param {string|null} [o.seat]  this dispatch's bare seat name, matched to POLICY.md's dispatch column
  * @param {string} o.date         YYYY-MM-DD
+ * @param {string[]} [o.workspaceRoots]  the workspace's absolute paths, so a brief may quote one
  */
-export function allocate({ briefs, policy, claims, repoState = new Map(), existingReports = new Set(), openLanes = [], closedLanes = openLanes, orphanedLanes = new Set(), limit = 8, as = null, seat = null, date }) {
+export function allocate({ briefs, policy, claims, repoState = new Map(), existingReports = new Set(), openLanes = [], closedLanes = openLanes, orphanedLanes = new Set(), limit = 8, as = null, seat = null, date, workspaceRoots = [] }) {
   // session id -> declared scope, for claims we can actually reason about.
   //
   // AN ORPHANED LANE IS EXCLUDED HERE, which is how "does not hold its scope" is implemented. The
@@ -119,7 +120,7 @@ export function allocate({ briefs, policy, claims, repoState = new Map(), existi
     // merely normalized away to empty (every token named some other repo), which still falls back to
     // the whole repo because that is the safe reading of a declaration this repo cannot use.
     const declaredNone = scopeDeclared && brief.scope.length === 0;
-    const scope = scopeDeclared ? normalizeScope(brief.scope, repo) : [WHOLE_REPO];
+    const scope = scopeDeclared ? normalizeScope(brief.scope, repo, { workspaceRoots }) : [WHOLE_REPO];
     const declaredScope = declaredNone ? [] : (scope.length ? scope : [WHOLE_REPO]);
 
     // EXCLUSIVE PATHS (2026-08-22, AMENDED 2026-08-24). A scope touching one of the repo's
@@ -132,7 +133,7 @@ export function allocate({ briefs, policy, claims, repoState = new Map(), existi
     //
     // The card still prints the declared scope; the widening is named on the card so the "fires
     // after" line explains itself.
-    const exclusiveSet = normalizeScope(rp.exclusive ?? [], repo);
+    const exclusiveSet = normalizeScope(rp.exclusive ?? [], repo, { workspaceRoots });
     const guarded = applyExclusive(declaredScope, exclusiveSet);
     const effScope = guarded.scope;
 

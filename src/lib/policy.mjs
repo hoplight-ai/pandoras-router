@@ -171,6 +171,8 @@ export function loadPolicy(root) {
       const rec = repos.get(e.repo);
       if (!rec) throw new Error(`policy: exclusive table names "${e.repo}", which is not in the repos table`);
       if (!e.path) throw new Error(`policy: exclusive table has a row for "${e.repo}" with no path`);
+      // Two paths in one cell would be read as one path that matches nothing, and neither would be held.
+      if (/`|,\s/.test(e.path)) throw new Error(`policy: exclusive table has a row for "${e.repo}" with path "${e.path}"; write one path per row`);
       rec.exclusive.push(e.path);
     }
   }

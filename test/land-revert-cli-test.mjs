@@ -266,6 +266,77 @@ T('RED-PROOF L7: revert.mjs run through a linked directory does its work, rather
   assert.match(r.stderr, /REFUSED: no lane "ghost1"/);
 }));
 
+// ---------------------------------------------------------------- L8: which main, and whose merge
+T('RED-PROOF L8: --record takes a merge made on the host and fetched, before local main is pulled', () => workspace((w) => {
+  w.lane('ceiling1');
+  const before = w.head();
+  git(w.web, 'checkout', '-q', '--detach');
+  git(w.web, 'merge', '-q', '--no-ff', '-m', 'Merge pull request #1', 'ceiling1-work');
+  const merge = w.head();
+  git(w.web, 'push', '-q', 'origin', 'HEAD:main');
+  git(w.web, 'fetch', '-q', 'origin');
+  git(w.web, 'checkout', '-q', 'main');
+  assert.equal(w.head(), before, 'the fixture needs local main behind the host');
+  const r = w.run(['land', 'ceiling1', '--record', merge]);
+  assert.equal(r.status, 0, r.out);
+  assert.equal(w.rows('LAND').length, 1);
+}, { remote: true }));
+T('RED-PROOF L8: a tag named main does not stand in for the branch main', () => workspace((w) => {
+  w.lane('ceiling1');
+  git(w.web, 'tag', 'main');
+  git(w.web, 'merge', '-q', '--no-ff', '-m', 'by hand', 'ceiling1-work');
+  const r = w.run(['land', 'ceiling1', '--record', w.head()]);
+  assert.equal(r.status, 0, r.out);
+}));
+T('RED-PROOF L8: with its own branch deleted, a lane still cannot record the merge that landed another', () => workspace((w) => {
+  w.lane('ceiling1');
+  w.lane('pool2');
+  assert.equal(w.run(['land', 'ceiling1']).status, 0);
+  git(w.web, 'branch', '-q', '-D', 'pool2-work');
+  const r = w.run(['land', 'pool2', '--record', w.head()]);
+  assert.equal(r.status, 2, r.out);
+  assert.match(r.out, /REFUSED: .*ceiling1/);
+  assert.equal(w.rows('LAND').length, 1);
+}));
+T('RED-PROOF L8: a branch that gained commits after its hand merge is told so, not that the merge is somebody else\'s', () => workspace((w) => {
+  w.lane('ceiling1');
+  git(w.web, 'merge', '-q', '--no-ff', '-m', 'by hand', 'ceiling1-work');
+  const merge = w.head();
+  git(w.web, 'checkout', '-q', 'ceiling1-work');
+  git(w.web, 'commit', '-q', '--allow-empty', '-m', 'one more');
+  git(w.web, 'checkout', '-q', 'main');
+  const r = w.run(['land', 'ceiling1', '--record', merge]);
+  assert.equal(r.status, 2, r.out);
+  assert.match(r.out, /commits? .*after|gained/);
+  assert.doesNotMatch(r.out, /somebody else/);
+  assert.equal(w.rows('LAND').length, 0);
+}));
+
+// ---------------------------------------------------------------- L9: what else the printed push would publish
+T('RED-PROOF L9: revert says how many other unpushed commits its next step would send, and when the landing is one of them', () => workspace((w) => {
+  w.lane('ceiling1');
+  assert.equal(w.run(['land', 'ceiling1', '--push']).status, 0);
+  git(w.web, 'commit', '-q', '--allow-empty', '-m', 'unrelated one');
+  git(w.web, 'commit', '-q', '--allow-empty', '-m', 'unrelated two');
+  const pushed = w.run(['revert', 'ceiling1']);
+  assert.equal(pushed.status, 0, pushed.out);
+  assert.match(pushed.out, /\b2 other commits\b/);
+  assert.doesNotMatch(pushed.out, /never pushed/);
+  w.lane('pool2');
+  git(w.web, 'push', '-q', 'origin', 'main');
+  assert.equal(w.run(['land', 'pool2']).status, 0);
+  const local = w.run(['revert', 'pool2']);
+  assert.equal(local.status, 0, local.out);
+  assert.match(local.out, /never pushed/);
+}, { remote: true }));
+T('L9: with nothing else waiting on main, revert mentions no other commits', () => workspace((w) => {
+  w.lane('ceiling1');
+  assert.equal(w.run(['land', 'ceiling1', '--push']).status, 0);
+  const r = w.run(['revert', 'ceiling1']);
+  assert.equal(r.status, 0, r.out);
+  assert.doesNotMatch(r.out, /other commit|never pushed/);
+}, { remote: true }));
+
 // ---------------------------------------------------------------- what already held
 T('land refuses a dirty main, a checkout off main, an empty lane, a missing branch and a second landing, moving nothing', () => workspace((w) => {
   w.lane('ceiling1');

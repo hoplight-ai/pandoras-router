@@ -94,12 +94,15 @@ export const BODY_CAP_BYTES = 1024 * 1024;
 /**
  * Build the request headers for one liveness config, reading credentials from `env` by NAME.
  *
- * @returns {{headers:Record<string,string>, missing:string|null, refused:string|null}}
+ * @returns {{headers:Record<string,string>, missing:string|null, refused:string|null, unsendable?:string|null}}
  *          `missing` names the environment variable that was expected and empty. The gate turns
  *          that into a SKIP rather than sending a bare request and grading the 401 as a failure:
  *          an unsent credential measures the credential, not the deployment.
  *          `refused` names a variable the policy asked for that lies OUTSIDE the probe prefix; its
  *          value is never read.
+ *          `unsendable` names a variable whose value holds a character no HTTP header can carry, a
+ *          line break most often. Node's fetch quotes such a value back in its error message, and
+ *          the probe prints that message, so the value must never reach fetch.
  */
 export function livenessHeaders(auth, env = process.env, envPrefix = DEFAULT_ENV_PREFIX) {
   if (!auth) return { headers: {}, missing: null, refused: null };
@@ -109,16 +112,22 @@ export function livenessHeaders(auth, env = process.env, envPrefix = DEFAULT_ENV
   const value = typeof raw === 'string' ? raw.trim() : '';
   if (!value) return { headers: {}, missing: name, refused: null };
 
+  // The env var holds `user:password`. Already-encoded values are accepted as-is so an operator
+  // who stored a full `Basic xxx` header is not silently double-encoded.
+  const encode = auth.kind === 'basic' && !/^basic\s/i.test(value);
+  if (!encode && /[^\t\x20-\x7e\x80-\xff]/.test(value)) return { headers: {}, missing: null, refused: null, unsendable: name };
+
   if (auth.kind === 'basic') {
-    // The env var holds `user:password`. Already-encoded values are accepted as-is so an operator
-    // who stored a full `Basic xxx` header is not silently double-encoded.
-    const header = /^basic\s/i.test(value) ? value : `Basic ${Buffer.from(value, 'utf8').toString('base64')}`;
+    const header = encode ? `Basic ${Buffer.from(value, 'utf8').toString('base64')}` : value;
     return { headers: { authorization: header }, missing: null, refused: null };
   }
   if (auth.kind === 'cookie') return { headers: { cookie: value }, missing: null, refused: null };
   if (auth.kind === 'header') return { headers: { [auth.header.toLowerCase()]: value }, missing: null, refused: null };
   return { headers: {}, missing: null, refused: null };
 }
+
+/** The skip reason for a credential no header can carry. The value itself is never in it. */
+const unsendableWhy = (repo, auth, name) => `SKIPPED: ${repo}'s row asks for ${auth.kind} auth from $${name}, and its value holds a line break or another character an HTTP header cannot carry. The value is not printed and the probe was NOT sent. ${NOT_A_PASS}`;
 
 /** Read at most `cap` characters of a response body, streaming when the runtime allows it. */
 export async function readBodyCapped(res, cap = BODY_CAP_BYTES) {
@@ -170,6 +179,9 @@ export function gradeLiveness({ status, body, expect, url, error = null }) {
         : `${url} answered ${status}, not 200. The surface is reachable and it is not serving this build.`,
     };
   }
+  if (typeof expect === 'string' && !expect.trim()) {
+    return { value: LIVE_SKIPPED, why: `SKIPPED: ${url} answered 200, and the string to look for is blank, which every page carries. Name a string this build serves. ${NOT_A_PASS}` };
+  }
   if (!expect) {
     return { value: LIVE_YES, why: `${url} answered 200, and this repo's policy asks for nothing more than a 200. ${STRING_YES_CAVEAT}` };
   }
@@ -207,7 +219,8 @@ export async function probeLiveness({ config, repo = 'this repo', env = process.
     };
   }
 
-  const { headers, missing, refused } = livenessHeaders(config.auth, env, envPrefix);
+  const { headers, missing, refused, unsendable } = livenessHeaders(config.auth, env, envPrefix);
+  if (unsendable) return { value: LIVE_SKIPPED, why: unsendableWhy(repo, config.auth, unsendable) };
   if (refused) {
     return {
       value: LIVE_SKIPPED,
@@ -478,7 +491,8 @@ function echoPreflight({ config, url, repo, env, fetchImpl, envPrefix }) {
   if (typeof fetchImpl !== 'function') {
     return { skip: { value: LIVE_SKIPPED, why: `SKIPPED: no fetch implementation is available in this runtime, so ${url} was never asked. ${NOT_A_PASS}` }, headers: {}, timeoutMs };
   }
-  const { headers, missing, refused } = livenessHeaders(config.auth, env, envPrefix);
+  const { headers, missing, refused, unsendable } = livenessHeaders(config.auth, env, envPrefix);
+  if (unsendable) return { skip: { value: LIVE_SKIPPED, why: unsendableWhy(repo, config.auth, unsendable) }, headers: {}, timeoutMs };
   if (refused) {
     return { skip: { value: LIVE_SKIPPED, why: `SKIPPED: ${repo}'s row asks for ${config.auth.kind} auth from $${refused}, and a probe may only send a variable whose name starts with ${envPrefix}. That value was never read and the probe was NOT sent. Mint a ${envPrefix}-prefixed variable for this probe and name it in the row. ${NOT_A_PASS}` }, headers: {}, timeoutMs };
   }

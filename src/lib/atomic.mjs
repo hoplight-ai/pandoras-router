@@ -18,7 +18,8 @@
 // only once all of them exist. A failure during the write phase therefore renames nothing at all,
 // and the temporary files written before it are cleaned up. Renames themselves are the one thing
 // that cannot be made all-or-nothing on a single filesystem, so they are kept to the end where the
-// only remaining work is the rename syscall itself.
+// only remaining work is the rename syscall itself. One that fails anyway (a file held open on
+// Windows) stops there, and the result names what was replaced and what was not.
 //
 // Every side effect is injected, which is what makes the order testable: the test drives it with
 // counters and never touches a disk.
@@ -64,13 +65,23 @@ export function replaceFromIndex({ files, readStaged, statTarget, writeTmp, rena
     return {
       ok: false,
       replaced: [],
-      why: `REFUSED: could not stage every replacement, so NOTHING was replaced. ${String(e.message).split('\n')[0]}. ${staged.length} temporary file(s) written before the failure were removed; the git index is still staged, so nothing is lost — fix the cause and run this again.`,
+      why: `REFUSED: could not stage every replacement, so NOTHING was replaced. ${String(e.message).split('\n')[0]}. ${staged.length} temporary file(s) written before the failure were removed.`,
     };
   }
   // ---- phase 2: rename. Every source file already exists, so the only work left is the syscall.
   const replaced = [];
   for (const s of staged) {
-    rename(s.tmp, s.file);
+    try {
+      rename(s.tmp, s.file);
+    } catch (e) {
+      const left = staged.slice(replaced.length);
+      for (const l of left) { try { unlink(l.tmp); } catch { /* cleanup is best effort */ } }
+      return {
+        ok: false,
+        replaced,
+        why: `STOPPED PART-WAY: ${s.file} could not be replaced. ${String(e.message).split('\n')[0]}. Replaced: ${replaced.map((x) => x.file).join(', ') || 'nothing'}. Not replaced: ${left.map((x) => x.file).join(', ')}.`,
+      };
+    }
     replaced.push(s);
   }
   return { ok: true, replaced, why: null };

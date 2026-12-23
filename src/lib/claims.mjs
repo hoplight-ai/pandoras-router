@@ -82,6 +82,26 @@ export const CLAIM_ADJUDICATION =
   'adjudicate: is the holder alive (ListAgents / session list), is its work merged, is its report on the bridge, '
   + 'does LANES.md carry a CLOSE? Dead on all four → release with a receipt naming which check you used.';
 
+/**
+ * One field of a pipe-separated record, made safe to sit in one. A `|` in a chat title shifted the
+ * timestamp out of its column, so the claim read as malformed and held nothing; a line break wrote a
+ * second record. `|` becomes `/`, which is what a ledger NOTE has always done with it.
+ */
+export const cellText = (v) => String(v ?? '').replace(/\s*[\r\n]+\s*/g, ' ').replace(/\|/g, '/').trim();
+
+/**
+ * Does this carry something a shell still acts on inside double quotes? `$` and a backtick run a command
+ * there, `!` recalls one, `%NAME%` expands in cmd, and `"` or a trailing `\` ends the quoting early.
+ */
+export const shellActive = (id) => /[$`"\\!\x00-\x1f\x7f]|%[^%]+%/.test(id);
+
+/**
+ * A lane id, claim id or path as it has to be typed in a printed command: quoted when a shell would
+ * split it. One that quotes do not make safe is not printed in the command at all, because the command
+ * is there to be pasted: new ones are refused, and an old one is named beside the command.
+ */
+export const typed = (id) => (/^[\w./:@-]+$/.test(id) ? id : shellActive(id) ? 'QUOTE-THE-NAME-ABOVE-FOR-YOUR-SHELL' : `"${id}"`);
+
 export function claimsFile(root) {
   return path.join(root, '_handoffs', '_lanes', 'CLAIMS.md');
 }
@@ -172,6 +192,13 @@ export function sameLaneTwice(rows, repo) {
 export function appendToClaims(root, block) {
   return withLock(root, () => {
     const file = claimsFile(root);
+    if (!fs.existsSync(file)) {
+      // Not created here. The file is the only record of who is writing where, so its absence is a
+      // workspace to put right, never an empty board to start writing on.
+      const e = /** @type {Error & {code?:string}} */ (new Error(`claim REFUSED — ${file} does not exist, so nobody's claim can be read or written. Copy examples/CLAIMS.md there. Nothing was written.`));
+      e.code = 'LOCK_NO_STATE';
+      throw e;
+    }
     const before = fs.readFileSync(file, 'utf8');
     writeStateFile(root, file, before.endsWith('\n') ? `${before}${block}\n` : `${before}\n${block}\n`);
   });
@@ -179,12 +206,12 @@ export function appendToClaims(root, block) {
 
 /** Append one claim line. Append-only by design: the root folder is not a git repo. */
 export function appendClaim(root, { repo, chat, stamp, session, note = null }) {
-  const line = `${repo} | ${chat} | ${stamp} | ${session}`;
+  const line = [repo, chat, stamp, session].map(cellText).join(' | ');
   // An optional comment ABOVE the claim, for anything a reader needs that the four fields cannot
   // carry. Every hand-written release in this file's history left a paragraph explaining itself and
   // every tool-driven one left nothing; this is how a tool leaves one. It can never be re-parsed as
   // a claim — the parser skips `#` before it looks at anything else.
-  const block = note ? `# ${String(note).replace(/\n/g, ' ')}\n${line}` : line;
+  const block = note ? `# ${String(note).replace(/[\r\n]+/g, ' ')}\n${line}` : line;
   appendToClaims(root, block);
   return line;
 }
@@ -202,7 +229,7 @@ export function appendClaim(root, { repo, chat, stamp, session, note = null }) {
 export function rewriteClaims(root, transform) {
   return withLock(root, () => {
     const file = claimsFile(root);
-    const before = fs.readFileSync(file, 'utf8');
+    const before = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : ''; // no file, nothing to release
     const out = transform(before);
     if (out.text !== before) writeStateFile(root, file, out.text);
     return out;

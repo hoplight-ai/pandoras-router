@@ -18,7 +18,9 @@
 //      own words, if this card no longer fires. Two dispatchers opening overlapping lanes at the
 //      same moment used to both succeed here. See openCasVerdict in lib/open.mjs.
 //   4. Refuses an existing branch or an existing checkout directory. Reusing a branch name that
-//      has already been merged is the consumed-name rule's failure mode in git form.
+//      has already been merged is the consumed-name rule's failure mode in git form. Refuses a lane
+//      id a running lane already holds, in this repo or another: two briefs named `Web-FIX1-...` and
+//      `Api-FIX1-...` both derive `fix1`, and every record and claim is joined on it.
 //   5. Appends the four-field claim line to CLAIMS.md.
 //   6. Appends an OPEN record to LANES.md carrying the lane's declared file scope — which is the
 //      only place an active lane's scope is written down, and therefore the thing that makes a
@@ -29,8 +31,9 @@
 //      record. A card whose target is NOT a git repository (a workspace root, say) opens IN PLACE
 //      instead: no branch, no checkout, claim and ledger record only. See lib/open.mjs.
 //
-// The port is base + (open lanes already on this repo), so two lanes in one repo do not fight over
-// 5173 and nobody has to remember which one took it.
+// The port is the first one from the repo's base up that no open lane holds, so two lanes do not fight
+// over 5173 and nobody has to remember which one took it. It used to be base + the number of open
+// lanes, which handed out a running lane's port as soon as an earlier lane closed.
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -38,9 +41,9 @@ import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { gather, decide } from './lane-alloc.mjs';
 import { git, isRepo, repoDirFor } from '../lib/gitread.mjs';
-import { appendClaim, releaseClaim } from '../lib/claims.mjs';
-import { recordOpen, recordNote, readLanes } from '../lib/lanes.mjs';
-import { laneOpenPlan, openRefusal, openCasVerdict, resumeVerdict, IN_PLACE } from '../lib/open.mjs';
+import { appendClaim, releaseClaim, activeWriters, cellText, typed, shellActive } from '../lib/claims.mjs';
+import { recordOpen, recordNote, readLanes, encodeScope } from '../lib/lanes.mjs';
+import { laneOpenPlan, openRefusal, openCasVerdict, resumeVerdict, readArgs, IN_PLACE } from '../lib/open.mjs';
 import { laneKey } from '../lib/lanes.mjs';
 import { withLock } from '../lib/lock.mjs';
 import { repoPolicy } from '../lib/policy.mjs';
@@ -111,11 +114,6 @@ function newestMtimeMin(dir, depth = 0) {
     } catch { /* unreadable entry: contributes nothing, stays unknown */ }
   }
   return newest;
-}
-
-function arg(args, name, dflt) {
-  const i = args.indexOf(name);
-  return i >= 0 && args[i + 1] ? args[i + 1] : dflt;
 }
 
 /**
@@ -279,19 +277,23 @@ export function copyEnvFile({ repoDir, checkoutDir, inPlace, envKeys = null }) {
   }
 }
 
+/** A directory as it is reached from where this was run, which need not be the workspace root. */
+const fromHere = (dir) => (path.relative(process.cwd(), dir) || '.').split(path.sep).join('/');
+
 function die(msg) {
   console.error(`lane-open REFUSED\n  ${msg}`);
   process.exit(1);
 }
 
 function main() {
-  const args = process.argv.slice(2);
-  const brief = args.find((a) => !a.startsWith('--') && args[args.indexOf(a) - 1] !== '--chat');
-  const chat = arg(args, '--chat', null);
-  const dry = args.includes('--dry-run');
-  const allowQueued = args.includes('--queued');
-  const install = args.includes('--install');
-  if (!brief || !chat) {
+  const args = readArgs(process.argv.slice(2), { values: ['--chat'], switches: ['--dry-run', '--queued', '--install'] });
+  const brief = args.positional[0];
+  const chat = cellText(args.value['--chat']);
+  const dry = args.on.has('--dry-run');
+  const allowQueued = args.on.has('--queued');
+  const install = args.on.has('--install');
+  if (args.problem || !brief || !chat) {
+    if (args.problem) console.error(`lane-open REFUSED\n  ${args.problem}. Nothing was written.`);
     console.error('usage: pandoras-router open <brief-filename> --chat "<chat title>" [--dry-run] [--queued] [--install]');
     process.exit(2);
   }
@@ -305,6 +307,10 @@ function main() {
     die(near
       ? `"${brief}" was not carded: ${near.why} — ${near.detail}`
       : `no card for "${brief}". Run: pandoras-router alloc --limit 99`);
+  }
+  // The lane id is the brief's filename, and it goes into the close command printed below.
+  if (shellActive(card.lane)) {
+    die(`"${brief}" gives the lane id "${card.lane}", which has a character in it (one of $ \` " \\ ! a %NAME% or a control character) that a shell acts on even inside quotes.\n  The commands printed for a lane have to be safe to paste. Rename the brief without it. Nothing was written.`);
   }
   if (card.firesAfter && !allowQueued) {
     // Two different sentences, because "someone else is writing here" and "you never released your
@@ -320,7 +326,7 @@ function main() {
         worktreeDirty: live.worktreeDirty,
         newestTouchMin: live.newestTouchMin,
       });
-      die(`card "${card.lane}" is QUEUED on ${card.repo}.\n  ${r.message}`);
+      die(`card "${card.lane}" is QUEUED on ${card.repo}, behind ${card.firesAfter}.\n  ${r.message}`);
     }
     die(`card "${card.lane}" is QUEUED behind ${card.firesAfter}.\n  Opening it anyway puts two writers in ${card.repo}. If that is deliberate, re-run with --queued and the override goes in the ledger.`);
   }
@@ -335,6 +341,7 @@ function main() {
   const inPlace = plan_.mode === IN_PLACE;
 
   const checkoutDir = inPlace ? repoDir : path.join(ROOT, card.checkout);
+  const checkoutAt = fromHere(checkoutDir);
 
   const baseRef = inPlace ? null
     : git(repoDir, ['rev-parse', '--verify', '--quiet', 'refs/remotes/origin/main']) ? 'origin/main' : 'main';
@@ -346,12 +353,22 @@ function main() {
 
   /**
    * Everything that depends on the ledger: resume, the existing-checkout and existing-branch
-   * refusals, the port, the branch and worktree the OPEN row names. A function of the ledger it is
-   * handed, because it runs twice: once against the allocator's read for --dry-run, and once against
+   * refusals, the port, the branch and worktree the OPEN row names. A function of the board it is
+   * handed (decide()'s ledger, claims and orphans), because it runs twice: once against the allocator's read for --dry-run, and once against
    * the re-read INSIDE the lock for the real open, so the port and the resume verdict are never
    * computed from a ledger somebody else has since appended to.
    */
-  const planFrom = (ledger) => {
+  const planFrom = ({ openLanes: ledger, claims, orphans }) => {
+    // ONE LANE ID, ONE RUNNING LANE. The ledger folds records by lane id and a close releases claims by
+    // session id, and both come from the brief's lane token. A second OPEN under an id in use replaced
+    // the running lane's scope, so the next overlapping lane was let in, and closing either lane
+    // released both. `--queued` does not reach here: it overrides a wait, not an identity.
+    const running = ledger.find((l) => l.lane === card.lane && l.status === 'OPEN' && !orphans.has(l.lane)
+      && claims.rows.some((c) => !c.malformed && !c.stale && c.session === l.session));
+    if (running) {
+      return { refusal: `lane id "${card.lane}" belongs to a lane that is still running on ${running.repo}, opened ${running.opened}.\n  Records and claims are joined on that id, so a second lane under it would take over the first one's scope.\n  Close that lane first, or rename this brief so its lane token is its own. Nothing was written.` };
+    }
+
     // RESUME (Gov-GAMMA1 W2). A PARTIAL close leaves its checkout standing by design, and this script
     // used to refuse every one of them — so every retry of a partial lane left the machinery and was
     // stitched by hand. The refusal is unchanged for every OTHER existing directory; see resumeVerdict
@@ -362,15 +379,16 @@ function main() {
       : resumeVerdict({ checkoutExists: fs.existsSync(checkoutDir), lane: priorLane });
 
     if (!inPlace && fs.existsSync(checkoutDir) && !resume.resume) {
-      return { refusal: `checkout directory ${card.checkout} already exists, and it is not resumable.\n  ${resume.why}\n  Nothing was created and nothing was removed.` };
+      return { refusal: `checkout directory ${checkoutAt} already exists, and it is not resumable.\n  ${resume.why}\n  Nothing was created and nothing was removed.` };
     }
     if (!inPlace && !resume.resume) {
       const branchExists = git(repoDir, ['rev-parse', '--verify', '--quiet', `refs/heads/${card.branch}`]);
       if (branchExists) return { refusal: `branch ${card.branch} already exists in ${card.repo}. Branch names are never reused — a merged name reused is the consumed-name rule's failure in git form. Rename the brief or open with a new lane id.` };
     }
 
-    const openHere = ledger.filter((l) => l.status === 'OPEN' && l.repo === card.repo).length;
-    const port = card.port ? card.port + openHere : null;
+    const portsHeld = new Set(ledger.filter((l) => l.status === 'OPEN').map((l) => Number(l.port)));
+    let port = card.port || null;
+    while (port && portsHeld.has(port)) port++;
     // ON RESUME THE BRANCH COMES FROM THE LEDGER, not from the card. The card derives a branch name
     // from the brief's filename, and a brief renamed between passes would derive a different one — at
     // which point the lane would be told to work on a branch its own checkout is not standing on.
@@ -381,16 +399,16 @@ function main() {
   };
 
   if (dry) {
-    const p = planFrom(r.openLanes);
+    const p = planFrom(r);
     if (p.refusal) die(p.refusal);
     const plan = [
       p.resume.resume
-        ? `(no worktree created — RESUME on the existing ${p.ledgerWorktree}, branch ${p.ledgerBranch})`
+        ? `(no worktree created — RESUME on the existing ${fromHere(path.join(ROOT, p.ledgerWorktree))}, branch ${p.ledgerBranch})`
         : inPlace
           ? `(no worktree — ${plan_.why})`
-          : `git -C ${card.repo} worktree add -b ${card.branch} ../${card.checkout} ${baseRef}`,
+          : `git -C ${typed(fromHere(repoDir))} worktree add -b ${card.branch} ${typed(`../${card.checkout}`)} ${baseRef}`,
       `CLAIMS.md  += ${card.repo} | ${chat} | ${stamp} | ${session}`,
-      `LANES.md   += OPEN | ${card.lane} | ${card.repo} | ${p.ledgerBranch} | ${p.ledgerWorktree} | ${p.port ?? '-'} | ${card.report} | ${card.scope.join(' ')} | ${session} | ${stamp} | ${baseSha ?? '-'}`,
+      `LANES.md   += OPEN | ${card.lane} | ${card.repo} | ${p.ledgerBranch} | ${p.ledgerWorktree} | ${p.port ?? '-'} | ${card.report} | ${encodeScope(card.scope)} | ${session} | ${stamp} | ${baseSha ?? '-'}`,
     ];
     console.log(`lane-open DRY RUN — nothing was written.\n${plan.map((x) => `  ${x}`).join('\n')}`);
     process.exit(0);
@@ -415,10 +433,12 @@ function main() {
   const opened = withLock(ROOT, () => {
     const fresh = decide(r);
     const freshCard = fresh.cards.find((c) => c.brief === brief) ?? null;
-    const cas = openCasVerdict({ card, freshCard, queued: allowQueued });
+    const shown = new Set(activeWriters(r.claims.rows, card.repo).map((c) => c.raw));
+    const joined = activeWriters(fresh.claims.rows, card.repo).find((c) => !shown.has(c.raw)) ?? null;
+    const cas = openCasVerdict({ card, freshCard, queued: allowQueued, joined });
     if (!cas.ok) return { cas };
 
-    const p = planFrom(fresh.openLanes);
+    const p = planFrom(fresh);
     if (p.refusal) return { refusal: p.refusal };
 
     // THE RESUMED MARKER IS A COMMENT LINE, NOT A FOURTH-FIELD SUFFIX, and that is deliberate. The
@@ -443,11 +463,16 @@ function main() {
       const added = git(repoDir, ['worktree', 'add', '-b', card.branch, checkoutDir, baseRef]);
       if (added === null || !fs.existsSync(checkoutDir)) {
         // The records are already written. The claim is released as commented history so the repo is
-        // not held by a lane with nowhere to work, and a NOTE says why. The OPEN row stays: this file is
-        // append-only, and its missing checkout is exactly what the orphan probe reads as a freed slot.
+        // not held by a lane nobody was told to start, and a NOTE says why. The OPEN row stays: this
+        // file is append-only, and either its missing checkout or its missing claim is what the board
+        // reads as an orphan. A `post-checkout` hook that fails makes git exit non-zero with the
+        // checkout already in place, so which of the two it was is looked at rather than assumed.
+        const left = fs.existsSync(checkoutDir);
         const released = releaseClaim(ROOT, session);
-        recordNote(ROOT, card.lane, `WORKTREE-FAILED: git worktree add failed after the claim and OPEN row were written; ${released.length} claim line(s) released. Record the CLOSE with: pandoras-router close ${card.lane}`);
-        return { refusal: `git worktree add failed for ${card.checkout}, after the claim and the OPEN row were written.\n  The claim was released (commented, in CLAIMS.md) and a WORKTREE-FAILED note is in LANES.md.\n  The OPEN row stands with no checkout, which the board reads as an orphan with its slot freed.\n  Record the CLOSE with: pandoras-router close ${card.lane}` };
+        recordNote(ROOT, card.lane, `WORKTREE-FAILED: git worktree add failed after the claim and OPEN row were written; ${released.length} claim line(s) released. Record the CLOSE with: pandoras-router close ${typed(card.lane)} --apply`);
+        return { refusal: `git worktree add failed for ${checkoutAt}, after the claim and the OPEN row were written.\n  The claim was released (commented, in CLAIMS.md) and a WORKTREE-FAILED note is in LANES.md.\n  ${left
+          ? `git left a checkout at ${checkoutAt} before it failed (a post-checkout hook does this). Nothing here removed it.`
+          : 'The OPEN row stands with no checkout, which the board reads as an orphan with its slot freed.'}\n  Record the CLOSE with: pandoras-router close ${typed(card.lane)} --apply` };
       }
     }
     return { p, claimLine, ledgerLine, overrode: freshCard.firesAfter };
@@ -476,10 +501,10 @@ function main() {
 
   console.log(`lane-open OK — ${card.lane}${resume.resume ? '  (RESUMED)' : ''}`);
   console.log(resume.resume
-    ? `  RESUME     ${ledgerWorktree}   (existing branch ${ledgerBranch}) — ${resume.why}`
+    ? `  RESUME     ${fromHere(path.join(ROOT, ledgerWorktree))}   (existing branch ${ledgerBranch}) — ${resume.why}`
     : inPlace
       ? `  IN PLACE   ${card.repo} — ${plan_.why}`
-      : `  checkout   ${card.checkout}   (branch ${card.branch} off ${baseRef} @ ${baseSha})`);
+      : `  checkout   ${checkoutAt}   (branch ${card.branch} off ${baseRef} @ ${baseSha})`);
   console.log(`  port       ${port ?? '(no dev server for this repo)'}`);
   // DEPENDENCIES. `git worktree add` copies tracked files and nothing else, so a fresh checkout has
   // no node_modules. That is not a mild inconvenience: the test run reports near-total failure,
@@ -495,7 +520,7 @@ function main() {
   const haveModules = !inPlace && fs.existsSync(path.join(checkoutDir, 'node_modules'));
   const deps = installPlan({ inPlace, hasPackageJson: pkgHere, hasModules: haveModules, install });
   if (deps.run) {
-    console.log(`  install    npm ci in ${card.checkout} ...`);
+    console.log(`  install    npm ci in ${checkoutAt} ...`);
     try {
       const npmCi = installCommand();
       if (!npmCi.command) throw new Error(`npm could not be found; looked at ${npmCi.tried.join(', ')}`);
@@ -531,9 +556,11 @@ function main() {
     console.log('');
   }
   console.log(inPlace
-    ? `  Work in ${card.repo} itself — there is no checkout and no branch, so nothing here is\n  recoverable by commit. Read a file before you overwrite it. Close it with:`
+    ? `  Work in ${fromHere(repoDir)} itself — there is no checkout and no branch, so nothing here is\n  recoverable by commit. Read a file before you overwrite it. Close it with:`
     : '  A LANE WORKER opens its session INSIDE that checkout and runs bare commands there.\n  A DISPATCHER does not. Stay in the repo\'s own working copy and reach this checkout by path,\n  because closing the lane later removes this directory and would take the session with it.\n  Close it with:');
-  console.log(`    pandoras-router close ${card.lane} --status DONE`);
+  // `--apply` is what records it. This printed `--status DONE`, which close has never read: the gates
+  // decide the grade, and without --apply they only measure.
+  console.log(`    pandoras-router close ${typed(card.lane)} --apply`);
   // Asked a SECOND time, against the disk as it stands now rather than against the answer above: an
   // install that ran and failed leaves the checkout in exactly the state this warning is for.
   if (installPlan({ inPlace, hasPackageJson: pkgHere, hasModules: fs.existsSync(path.join(checkoutDir, 'node_modules')), install: false }).warn) {
@@ -541,17 +568,22 @@ function main() {
     console.log('  THIS CHECKOUT HAS NO node_modules, so its first gate run will report crashed rows that');
     console.log('  look exactly like a broken main, and the close\'s build gate will record skip. Run this');
     console.log('  BEFORE you believe any red, and before any build, gate or hermetic run:');
-    console.log(`      npm --prefix ${card.checkout} ci`);
+    console.log(`      npm --prefix ${typed(checkoutAt)} ci`);
     console.log('  Or re-open with --install next time and this script does it.');
   }
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+// Both sides with links resolved: Node resolves them in import.meta.url and not in argv[1], so
+// started through a linked directory this compared unequal, and open printed nothing and exited 0.
+const real = (p) => { try { return fs.realpathSync.native(p); } catch { return path.resolve(p); } };
+if (process.argv[1] && real(process.argv[1]) === real(fileURLToPath(import.meta.url))) {
   try {
     main();
   } catch (e) {
     // A live holder past the wait: the refusal names it, and a stack trace would bury that.
     if (e?.code === 'LOCK_HELD' || e?.code === 'LOCK_NO_STATE') die(e.message);
+    // Nor for a workspace table that refuses to load: its message already says which row and why.
+    if (/^(policy|prefixes|md-table): /.test(e?.message)) die(`${e.message}\n  Run: pandoras-router check`);
     throw e;
   }
 }

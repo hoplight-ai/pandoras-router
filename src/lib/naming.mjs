@@ -66,8 +66,14 @@ export function slugFor(filename) {
   return tail.filter(Boolean).join('-') || 'work';
 }
 
-export const branchFor = (lane, slug) => `${lane}-${slug}`;
-export const worktreeFor = (repo, lane) => `${repo}-${lane}`;
+// A brief may be called `Fix login bug.md`. Git refuses a branch with a space in it, and refused it
+// after `open` had already written the claim, so the parts of the lane id git or a pasted command
+// cannot carry become `-`. The lane id itself keeps its spelling: a close finds the brief by it.
+const refSafe = (lane) =>
+  String(lane).replace(/[^\p{L}\p{M}\p{N}._-]+/gu, '-').replace(/\.{2,}/g, '-').replace(/^[-.]+|[-.]+$/g, '') || 'lane';
+
+export const branchFor = (lane, slug) => `${refSafe(lane)}-${slug}`;
+export const worktreeFor = (repo, lane) => `${repo}-${refSafe(lane)}`;
 export const sessionIdFor = (lane) => `dispatch-lane-${lane}`;
 
 /** Report names carry the lane. That is the whole defence against a second session's overwrite. */

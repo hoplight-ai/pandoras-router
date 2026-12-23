@@ -108,7 +108,9 @@ export function classifyBridge(root, vocab) {
   const out = [];
   for (const name of fs.readdirSync(dir).sort()) {
     if (!name.endsWith('.md')) continue;
-    if (!fs.statSync(path.join(dir, name)).isFile()) continue;
+    // A name with nothing behind it is not a brief: an editor's lock file is a dangling link ending in
+    // .md, and a file another session renames can go between the listing and this line.
+    if (!fs.statSync(path.join(dir, name), { throwIfNoEntry: false })?.isFile()) continue;
     out.push(classify(name, vocab));
   }
   return out;

@@ -16,6 +16,7 @@ import path from 'node:path';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { withLock } from '../src/lib/lock.mjs';
+import { commandPath } from '../src/lib/land.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROUTER = path.join(HERE, '..', 'src', 'bin', 'router.mjs');
@@ -336,6 +337,72 @@ T('L9: with nothing else waiting on main, revert mentions no other commits', () 
   assert.equal(r.status, 0, r.out);
   assert.doesNotMatch(r.out, /other commit|never pushed/);
 }, { remote: true }));
+
+// ---------------------------------------------------------------- L10: a printed command never runs part of a path
+T('RED-PROOF L10: a path holding `$(...)`, a backtick or a quote is never put inside a command to paste', () => workspace((w) => {
+  for (const name of ['a $(id) b', 'a`id`b', 'a "b', 'a$HOME']) {
+    const printed = commandPath(path.join(w.top, name), w.top);
+    assert.doesNotMatch(printed, /[$`]|."./, `printed as ${printed}`);
+  }
+  assert.equal(commandPath(path.join(w.top, 'my workspace', 'web'), w.top), '"my workspace/web"');
+  const elsewhere = path.join(w.top, 'elsewhere');
+  fs.mkdirSync(elsewhere);
+  w.lane('ceiling1');
+  for (const verb of ['land', 'revert']) {
+    const r = w.run([verb, 'ceiling1'], { cwd: elsewhere });
+    assert.equal(r.status, 0, r.out);
+    const commands = r.out.split('\n').filter((l) => l.includes('git -C '));
+    assert.ok(commands.length > 0, r.out);
+    for (const l of commands) assert.doesNotMatch(l, /\$\(/, `pasting this runs part of the path: ${l}`);
+    assert.ok(r.out.includes(w.web), `the directory a command could not carry has to be named beside it:\n${r.out}`);
+  }
+}, { name: 'ws $(id)' }));
+
+// ---------------------------------------------------------------- L11: the lock lost while git was working
+/** A hook of the repository's own that takes as long as five minutes would: another process has broken the lock and holds it. */
+function loseLockIn(w, hook) {
+  const lock = path.join(w.root, '_handoffs', '_lanes', '.lock');
+  const file = path.join(w.web, '.git', 'hooks', hook);
+  const other = JSON.stringify({ pid: 1, host: 'another-host', at: new Date().toISOString(), by: 'router.mjs', nonce: 'other' });
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, `#!/bin/sh\nprintf '%s' '${other}' > '${lock.split(path.sep).join('/')}'\n`, { mode: 0o755 });
+  return () => { fs.rmSync(file); fs.rmSync(lock); };
+}
+T('RED-PROOF L11: a landing that loses the lock during the merge says the merge stands and prints the command that records it', () => workspace((w) => {
+  w.lane('ceiling1');
+  const over = loseLockIn(w, 'post-merge');
+  const r = w.run(['land', 'ceiling1']);
+  over();
+  assert.equal(r.status, 1, r.out);
+  assert.equal(w.rows('LAND').length, 0, 'the fixture must have cost the landing its row');
+  assert.doesNotMatch(r.out, /^\s+at .*:\d+:\d+/m, 'a stack trace is not an answer');
+  assert.doesNotMatch(r.out, /Run the command again/i, 'running land again is refused: the lane is on main already');
+  const line = r.out.split('\n').find((l) => l.includes('pandoras-router land ceiling1 --record '));
+  assert.ok(line, r.out);
+  const sha = line.split('--record ')[1].trim();
+  assert.equal(sha, w.head());
+  const fixed = w.run(['land', 'ceiling1', '--record', sha]);
+  assert.equal(fixed.status, 0, fixed.out);
+  assert.equal(w.run(['revert', 'ceiling1']).status, 0);
+}));
+T('RED-PROOF L11: a revert that loses the lock during the commit says main already carries it and prints the row the ledger is missing', () => workspace((w) => {
+  w.lane('ceiling1');
+  assert.equal(w.run(['land', 'ceiling1']).status, 0);
+  const over = loseLockIn(w, 'post-commit');
+  const r = w.run(['revert', 'ceiling1']);
+  over();
+  assert.equal(r.status, 1, r.out);
+  assert.ok(!fs.existsSync(path.join(w.web, 'ceiling1.txt')), 'the fixture must have reverted the lane');
+  assert.equal(w.rows('REVERT').length, 0, 'the fixture must have cost the revert its row');
+  assert.doesNotMatch(r.out, /^\s+at .*:\d+:\d+/m, 'a stack trace is not an answer');
+  assert.doesNotMatch(r.out, /Run the command again/i);
+  const row = r.out.split('\n').map((l) => l.trim()).find((l) => l.startsWith('REVERT | ceiling1 | '));
+  assert.ok(row?.includes(` | ${w.head()} | `), r.out);
+  fs.appendFileSync(path.join(w.root, '_handoffs', '_lanes', 'LANES.md'), `${row}\n`);
+  const again = w.run(['revert', 'ceiling1']);
+  assert.equal(again.status, 2, again.out);
+  assert.match(again.out, /already has a REVERT record/);
+}));
 
 // ---------------------------------------------------------------- what already held
 T('land refuses a dirty main, a checkout off main, an empty lane, a missing branch and a second landing, moving nothing', () => workspace((w) => {

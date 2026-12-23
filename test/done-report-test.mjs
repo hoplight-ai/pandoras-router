@@ -111,6 +111,15 @@ T('RED-PROOF status: any other word in front of DONE takes it back, whatever sta
   }
 });
 
+T('RED-PROOF status: a qualifier straight after DONE takes it back, and a sentence about the work does not', () => {
+  for (const s of ['DONE (partial)', 'DONE (partially)', 'DONE except tests', 'DONE, except tests', 'DONE but the deploy failed', 'DONE - but not deployed', 'DONE, mostly', 'DONE (partial: tests missing)', 'DONE (partial - deploy failed)', '**DONE** (except the tests)', 'DONE apart from the tests', 'DONE-ish']) {
+    holds(doc(`STATUS: ${s}`, EVIDENCE), `STATUS: ${s}`);
+  }
+  for (const s of ['DONE - partial refunds now work', 'DONE (partial index added)', 'DONE - nearly doubled throughput', 'DONE. But read the note on env vars', 'DONE: except clauses now rethrow', 'DONE - nothing except docs changed', 'DONE - button renders']) {
+    clean(doc(`STATUS: ${s}`, EVIDENCE), `STATUS: ${s}`);
+  }
+});
+
 T('RED-PROOF status: an unmade choice is seen through its quoting and its commas', () => {
   for (const s of ['`DONE` | `PARTIAL` | `BLOCKED`', 'DONE, PARTIAL or BLOCKED', 'DONE, PARTIAL, BLOCKED', 'DONE \\| PARTIAL', '[DONE|BLOCKED]', 'DONE or NOT DONE']) {
     holds(doc(`STATUS: ${s}`, EVIDENCE), `STATUS: ${s}`);

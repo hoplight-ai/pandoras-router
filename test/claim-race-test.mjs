@@ -303,6 +303,48 @@ T('RED-PROOF a ledger that cannot be written: open takes its claim back and refu
   }
 }));
 
+T('RED-PROOF one failed look at LANES.md or CLAIMS.md during close: a recorded CLOSE never leaves the claim held', () => withFaults(async (preload) => {
+  const bad = [];
+  for (const file of ['LANES.md', 'CLAIMS.md']) {
+    let at = 1;
+    for (let fired = true; fired && at <= 60; at++) {
+      await withWorkspace((ws) => {
+        brief(ws, 'Web-ALPHA1-One.md', 'web', '`src/a.ts`');
+        assert.equal(cli(ws, ['open', 'Web-ALPHA1-One.md', '--chat', 'A']).status, 0);
+        const mark = path.join(ws, 'fired');
+        const r = cli(ws, ['close.mjs', 'alpha1', '--apply', '--no-build'], { preload, env: { FAULT_FILE: file, FAULT_AT: String(at), FAULT_FIRED: mark } });
+        fired = fs.existsSync(mark);
+        const closed = Boolean(readLanes(ws).find((l) => l.lane === 'alpha1').closed);
+        const held = claims(ws).length > 0;
+        if (closed === held || /\n\s+at /.test(r.out)) bad.push(`${file} call ${at} (${fired ? fs.readFileSync(mark, 'utf8') : 'none'}): closed=${closed} and claim held=${held}, exit ${r.status}`);
+      });
+    }
+    assert.ok(at > 3 && at < 60, `premise: the fault reached several calls on ${file} and then ran past the last one (stopped at ${at})`);
+  }
+  assert.deepEqual(bad, [], bad.join('; '));
+}));
+
+T('RED-PROOF a ledger or claims file that cannot be read at all: every command says which file, never a stack trace', async () => {
+  const bad = [];
+  for (const file of ['LANES.md', 'CLAIMS.md']) {
+    for (const args of [['board'], ['alloc'], ['open', 'Web-ALPHA1-One.md', '--chat', 'A'], ['close', 'alpha1'], ['close', 'alpha1', '--apply'], ['land', 'alpha1'], ['revert', 'alpha1'], ['check'], ['claim', 'take', 'web', '--as', 'A', '--why', 'x']]) {
+      await withWorkspace((ws) => {
+        brief(ws, 'Web-ALPHA1-One.md', 'web', '`src/a.ts`');
+        if (args[0] !== 'open') assert.equal(cli(ws, ['open', 'Web-ALPHA1-One.md', '--chat', 'A']).status, 0);
+        const at = path.join(ws, '_handoffs', '_lanes', file);
+        fs.rmSync(at);
+        fs.mkdirSync(at); // a directory of that name reads as an error on every platform, for any user
+        const r = cli(ws, args);
+        // land and revert never read the claims, and a close that writes nothing does not either.
+        const reads = file === 'LANES.md' || !(['land', 'revert'].includes(args[0]) || (args[0] === 'close' && args.length === 2));
+        if (/\n\s+at /.test(r.out)) bad.push(`${args.join(' ')} with no readable ${file}: a stack trace`);
+        else if (reads && (r.status === 0 || !r.out.includes(file))) bad.push(`${args.join(' ')} with no readable ${file}: exit ${r.status}, ${r.out.trim().split('\n').at(-1)}`);
+      });
+    }
+  }
+  assert.deepEqual(bad, [], bad.join('; '));
+});
+
 // ---------------------------------------------------------------- run
 let pass = 0;
 const fails = [];

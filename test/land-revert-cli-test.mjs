@@ -82,6 +82,21 @@ function printedGit(out, label) {
   return words.slice(1);
 }
 
+// ---------------------------------------------------------------- a tag called main
+T('RED-PROOF a tag named main does not take a checkout off main, and a detached one is still refused', () => workspace((w) => {
+  w.lane('ceiling1');
+  git(w.web, 'tag', 'main');
+  const landed = w.run(['land', 'ceiling1']);
+  assert.equal(landed.status, 0, landed.out);
+  const undone = w.run(['revert', 'ceiling1']);
+  assert.equal(undone.status, 0, undone.out);
+  w.lane('pool2');
+  git(w.web, 'checkout', '-q', '--detach');
+  const r = w.run(['land', 'pool2']);
+  assert.equal(r.status, 2, r.out);
+  assert.match(r.out, /not on main/);
+}));
+
 // ---------------------------------------------------------------- L1: --record
 T('RED-PROOF L1: --record refuses a merge that landed another lane, so revert cannot undo the wrong one', () => workspace((w) => {
   w.lane('ceiling1');

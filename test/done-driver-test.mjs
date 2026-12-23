@@ -773,7 +773,100 @@ T('RED-PROOF merged: a pull brings in the lane\'s own work or main\'s, by what t
     g(w.tree, ['branch', '-q', '-u', 'origin/main']);
     g(w.tree, ['pull', '-q', '--ff-only']);
     w.report();
-    mergedIs(w.close(), 'skip', 'the only commit pulled is a neighbour\'s');
+    const r = w.close();
+    mergedIs(r, 'skip', 'the only commit pulled is a neighbour\'s');
+    assert.match(r.gate('merged').note, /changes no file of its own/, 'the pull was not recognised as main');
+  });
+});
+
+T('RED-PROOF merged: a resumed lane still owes, and still owns, what its first pass landed', () => {
+  // A first pass that landed and closed PARTIAL, then the RESUME: a new OPEN row whose base is main as it
+  // stands now, and the note lane-open writes beside it.
+  const resumed = (recorded, between, second = (_w) => {}) => (w) => {
+    w.row.scope = 'app';
+    laneWork(w, 'app/one.txt');
+    if (recorded) w.landRecorded(); else w.land();
+    between(w);
+    const now = g(w.repo, ['rev-parse', 'main']);
+    w.landRow = `${w.landRow ?? ''}CLOSE | ${LANE} | PARTIAL | yes | n/a | no | yes | n/a | 2026-09-14T02:00:00.000Z | live=no | - | yes | - | scope\n`
+      + `OPEN | ${Object.values({ ...w.row, opened: '2026-09-14T03:00:00.000Z', base: now }).join(' | ')}\n`
+      + `NOTE | ${LANE} | RESUME: reopened on the existing checkout docs-lane\n`;
+    g(w.tree, ['merge', '-q', '--ff-only', 'main']);
+    second(w);
+    w.report();
+  };
+  for (const recorded of [true, false]) {
+    withLane((w) => {
+      resumed(recorded, () => w.neighbour())(w);
+      const r = w.close();
+      assert.equal(r.gate('merged').value, 'yes', r.gate('merged').note);
+      assert.equal(r.status, 'DONE', r.stdout + r.stderr);
+    });
+    withLane((w) => {
+      resumed(recorded, () => g(w.repo, ['revert', '-m', '1', '--no-edit', 'HEAD']), () => { laneWork(w, 'app/later.txt'); w.land(); })(w);
+      const r = w.close();
+      assert.equal(r.gate('merged').value, 'no', r.gate('merged').note);
+      notDone(r, 'what the first pass landed was reverted, and only the second pass is on main');
+    });
+  }
+});
+
+T('RED-PROOF merged: the router\'s own resume keeps the landing before it, for the close and for revert', () => {
+  withLane((w) => {
+    const run = (...args) => {
+      const r = spawnSync(process.execPath, [path.join(HERE, '..', 'src', 'bin', 'router.mjs'), ...args], { cwd: w.ws, env: { ...process.env, PANDORAS_ROOT: w.ws }, encoding: 'utf8', timeout: 60_000 });
+      return { status: r.status, out: `${r.stdout}${r.stderr}` };
+    };
+    const live = path.join(w.bridge, 'Docs-DOCS2-Second.md');
+    const brief = () => fs.writeFileSync(live, '# DOCS2: second\n\n## RUN THIS IN\n\n- **Folder:** `docs`\n- **Touches:** `app/one.txt`\n');
+    const rec = () => parseLanes(fs.readFileSync(w.ledger, 'utf8')).find((l) => l.lane === 'docs2');
+    for (const [k, v] of [['user.name', 'Test'], ['user.email', 'test@example.test'], ['commit.gpgsign', 'false']]) g(w.repo, ['config', k, v]);
+    brief();
+    const opened = run('open', 'Docs-DOCS2-Second.md', '--chat', 'A');
+    assert.equal(opened.status, 0, opened.out);
+    const first = rec();
+    write(path.join(w.ws, first.worktree), 'app/one.txt', 'the first pass\n');
+    commit(path.join(w.ws, first.worktree), 'the first pass');
+    assert.equal(run('land', 'docs2').status, 0);
+    w.report('# r\n\nSTATUS: PARTIAL\n\nEvidence: 5 of 5\n', first.report);
+    assert.match(run('close', 'docs2', '--apply').out, /STATUS +PARTIAL/);
+    brief();
+    const again = run('open', 'Docs-DOCS2-Second.md', '--chat', 'A', '--queued');
+    assert.match(again.out, /RESUMED/, 'premise: the second open resumes the first');
+    g(path.join(w.ws, first.worktree), ['merge', '-q', '--ff-only', 'main']);
+    fs.renameSync(live, path.join(w.bridge, 'consumed-Docs-DOCS2-Second-2.md'));
+    w.report(HONEST, rec().report);
+    const closed = run('close', 'docs2');
+    assert.match(closed.out, /STATUS +DONE/, closed.out);
+    const undo = run('revert', 'docs2', '--dry-run');
+    assert.equal(undo.status, 0, undo.out);
+    for (const cmd of ['board', 'alloc']) assert.equal(run(cmd).status, 0, cmd);
+  });
+});
+
+T('RED-PROOF a lane id opened again without a RESUME, or on another branch, starts from its own base', () => {
+  const rows = (branch, note) => parseLanes(['OPEN | x1 | docs | b1 | t | - | r.md | . | s | 2026-01-01T00:00:00Z | aaa', 'LAND | x1 | docs | b1 | ttt | mmm | - | - | 2026-01-02T00:00:00Z', `OPEN | x1 | docs | ${branch} | t | - | r.md | . | s | 2026-01-03T00:00:00Z | bbb`, `NOTE | x1 | ${note}`].join('\n'))[0];
+  assert.deepEqual([rows('b1', 'RESUME: again').base, rows('b1', 'RESUME: again').land?.merge], ['aaa', 'mmm']);
+  for (const r of [rows('b2', 'RESUME: again'), rows('b1', 'OVERRIDE --queued: RESUME: no')]) assert.deepEqual([r.base, r.land], ['bbb', null]);
+});
+
+T('RED-PROOF merged: a branch brought forward by a commit id is told what to do, and doing it works', () => {
+  withLane((w) => {
+    const own = laneWork(w);
+    w.land();
+    const main = w.neighbour();
+    g(w.tree, ['merge', '-q', '--ff-only', main]);
+    w.report();
+    const r = w.close();
+    mergedIs(r, 'skip', 'the reflog names a commit, not main');
+    assert.match(r.gate('merged').note, /lane's own last commit[\s\S]*git merge main/, r.gate('merged').note);
+    assert.doesNotMatch(r.gate('merged').note, /git reset|--hard/, 'a destructive command to paste');
+    w.neighbour('api/two.txt', 'two, moved on again\n');
+    g(w.tree, ['reset', '-q', '--hard', own]);
+    g(w.tree, ['merge', '-q', 'main']);
+    const after = w.close();
+    mergedIs(after, 'yes', 'the printed advice was followed');
+    assert.equal(after.status, 'DONE', after.stdout);
   });
 });
 
@@ -821,6 +914,35 @@ T('RED-PROOF merged: an unrelated ref that cannot be fetched does not hide a mai
 });
 
 // ---------------------------------------------------------------- the build, and what it leaves
+T('RED-PROOF merged: a lane that follows main and catches up with a bare pull is still measured', () => {
+  withLane((w) => {
+    const remote = path.join(w.ws, 'remote.git');
+    g(w.ws, ['init', '-q', '--bare', '-b', 'main', remote]);
+    g(w.repo, ['remote', 'add', 'origin', remote]);
+    laneWork(w, 'app/one.txt');
+    w.land();
+    w.neighbour();
+    g(w.repo, ['push', '-q', 'origin', 'main']);
+    g(w.repo, ['fetch', '-q', 'origin']);
+    // What `git worktree add -b <branch> <dir> origin/main` sets up when a lane is opened.
+    g(w.tree, ['branch', '-q', '-u', 'origin/main']);
+    g(w.tree, ['pull', '-q']);
+    w.report();
+    const r = w.close();
+    assert.equal(r.gate('merged').value, 'yes', r.gate('merged').note);
+    assert.equal(r.status, 'DONE', r.stdout + r.stderr);
+  });
+  withLane((w) => {
+    laneWork(w, 'app/one.txt');
+    w.land();
+    w.neighbour();
+    g(w.tree, ['branch', '-q', '-u', 'main']); // no remote: the lane follows the local main
+    g(w.tree, ['pull', '-q']);
+    w.report();
+    mergedIs(w.close(), 'yes', 'a lane that follows a local main');
+  });
+});
+
 T('RED-PROOF green: a worktree moved elsewhere does not make a repo with no build unbuildable', () => {
   withLane((w) => {
     laneWork(w);
@@ -859,6 +981,43 @@ T('RED-PROOF green: a close whose own build changed tracked files, or files in s
 });
 
 // ---------------------------------------------------------------- the rest
+T('RED-PROOF merged: a lane that reached main through another branch is held to its own files', () => {
+  // The lane goes into an integration branch beside a neighbour, and that branch goes into main.
+  const through = (w, there) => {
+    g(w.repo, ['checkout', '-q', '-b', 'next']);
+    g(w.repo, ['merge', '-q', '--no-ff', '-m', 'the lane into next', BRANCH]);
+    there();
+    w.neighbour();
+    g(w.repo, ['checkout', '-q', 'main']);
+    g(w.repo, ['merge', '-q', '--no-ff', '-m', 'next into main', 'next']);
+    w.report();
+  };
+  withLane((w) => {
+    laneWork(w, 'app/one.txt');
+    through(w, () => g(w.repo, ['revert', '-m', '1', '--no-edit', 'HEAD']));
+    const r = w.close();
+    assert.equal(r.gate('merged').value, 'no', r.gate('merged').note);
+    notDone(r, 'the lane was reverted before the branch that held it reached main');
+  });
+  withLane((w) => {
+    w.row.scope = 'app';
+    laneWork(w, 'app/one.txt');
+    through(w, () => {});
+    assert.equal(w.close().status, 'DONE', 'the neighbour\'s file was held against the lane');
+    w.neighbour('api/two.txt', 'two, edited again\n');
+    const r = w.close();
+    assert.equal(r.gate('merged').value, 'yes', r.gate('merged').note);
+  });
+  withLane((w) => {
+    w.row.scope = 'app';
+    const tip = laneWork(w, 'app/one.txt');
+    through(w, () => {});
+    w.landRow = `LAND | ${LANE} | docs | ${BRANCH} | ${tip} | ${g(w.repo, ['rev-parse', 'main'])} | - | - | 2026-09-14T01:00:00.000Z\n`;
+    const r = w.close();
+    assert.equal(r.gate('in-scope').value, 'yes', `with that merge recorded: ${r.gate('in-scope').note}`);
+  });
+});
+
 T('RED-PROOF carry-forward: a lane this close just read as merged is not listed as waiting to land', () => {
   withLane((w) => {
     honest(w);

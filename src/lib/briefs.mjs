@@ -277,9 +277,11 @@ function declarationText(lines, at, first, wasCut) {
     if (!open) {
       if (!t) break;
       if (/^#{1,6}\s/.test(t) || /^---+\s*$/.test(t) || /^```/.test(t)) break;
-      if (!SCOPE_CONTINUES.test(line)) {
+      const body = t.replace(LIST_ITEM, '');
+      // A line that is nothing but a path continues the list with or without its backticks.
+      const onlyPath = !/\s/.test(body) && bareWords(body).some((w) => PATH_WORD.test(w));
+      if (!SCOPE_CONTINUES.test(line) && !onlyPath) {
         const under = indentOf(line) > labelIndent;
-        const body = t.replace(LIST_ITEM, '');
         const item = LIST_ITEM.test(line) && (under || !labelInList) && /[^\s*,]/.test(tail);
         if (item && (under || !BRIEF_FIELD.test(body))) {
           // A note between two paths, or a bold label that names none: stepped over, not the end.

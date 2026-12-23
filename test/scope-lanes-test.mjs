@@ -208,6 +208,21 @@ T('RED-PROOF lanes: a root lane whose declared scope widened holds the repos it 
   });
 });
 
+T('RED-PROOF lanes: a root lane in a repo\'s folder of its own name meets the lane that wrote it the short way', () => {
+  // `web/core.py` in repo `web` reads as `core.py`. If it meant the folder, the root calls it web/web/core.py.
+  for (const [rootTouches, webTouches] of [['`web/web/core.py`', '`web/core.py`'], ['`web/web`', '`web/core.py`'], ['`web/web/web/x.py`', '`web/x.py`']]) withWorkspace((root) => {
+    brief(root, 'Root-DESK1-Sweep.md', 'root', rootTouches);
+    brief(root, 'Web-PAGE2-Edit.md', 'web', webTouches);
+    assert.equal(firing(root).length, 1, `root ${rootTouches} and web ${webTouches}: both fire`);
+    for (const [first, second] of [['Root-DESK1-Sweep.md', 'Web-PAGE2-Edit.md'], ['Web-PAGE2-Edit.md', 'Root-DESK1-Sweep.md']]) {
+      const lanesDir = path.join(root, '_handoffs', '_lanes');
+      for (const f of ['CLAIMS.md', 'LANES.md']) fs.copyFileSync(path.join(EXAMPLES, f), path.join(lanesDir, f));
+      opened(root, cardFor(root, first));
+      assert.ok(cardFor(root, second).firesAfter, `${second} fires while ${first} is open on the same file`);
+    }
+  });
+});
+
 T('lanes: a root lane with no Touches line holds the root\'s own files and no repo', () => withWorkspace((root) => {
   brief(root, 'Root-DESK1-Sweep.md', 'root', null);
   brief(root, 'Web-PAGE2-Edit.md', 'web', '`src/a.ts`');

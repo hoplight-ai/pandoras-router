@@ -252,6 +252,7 @@ T('RED-PROOF L6: run from another directory with PANDORAS_ROOT, as the README do
   w.lane('ceiling1');
   const landed = w.run(['land', 'ceiling1'], { cwd: elsewhere });
   assert.equal(landed.status, 0, landed.out);
+  assert.doesNotMatch(landed.out, /leave it out/, 'a space is quoted, so nothing was left out of the commands');
   const push = spawnSync('git', printedGit(landed.out, 'Next:'), { cwd: elsewhere, encoding: 'utf8' });
   assert.equal(push.status, 0, push.stderr);
   const undo = spawnSync('git', [...printedGit(landed.out, 'revert:'), '--no-edit'], { cwd: elsewhere, encoding: 'utf8' });
@@ -371,6 +372,32 @@ T('RED-PROOF L10: a path holding `$(...)`, a backtick or a quote is never put in
     for (const l of commands) assert.doesNotMatch(l, /\$\(/, `pasting this runs part of the path: ${l}`);
     assert.ok(r.out.includes(w.web), `the directory a command could not carry has to be named beside it:\n${r.out}`);
   }
+}, { name: 'ws $(id)' }));
+
+T('RED-PROOF L10: a path separated by backslashes, as on Windows, is not taken for one that quotes cannot carry', () => workspace((w) => {
+  const elsewhere = path.join(w.top, 'elsewhere');
+  fs.mkdirSync(elsewhere);
+  w.lane('ceiling1');
+  // What `path` answers on Windows, for the relative paths these commands print. Loaded before the driver.
+  const asWindows = "import path from 'node:path'; const r = path.relative; path.relative = (a, b) => r(a, b).split('/').join('\\\\'); path.sep = '\\\\';";
+  const env = { NODE_OPTIONS: `--import=data:text/javascript,${encodeURIComponent(asWindows)}` };
+  for (const verb of ['land', 'revert']) {
+    const out = w.run([verb, 'ceiling1'], { cwd: elsewhere, env });
+    assert.equal(out.status, 0, out.out);
+    assert.doesNotMatch(out.out, /leave it out/, `${verb} says the path was left out`);
+    assert.match(out.out, /git -C \.\.\/ws\/web /, `${verb} did not print the path`);
+  }
+}));
+T('RED-PROOF L10: a refusal whose command leaves out the lane worktree names the worktree, not only the main checkout', () => workspace((w) => {
+  w.lane('ceiling1');
+  git(w.web, 'commit', '-q', '--allow-empty', '-m', 'main moved');
+  const elsewhere = path.join(w.top, 'elsewhere');
+  fs.mkdirSync(elsewhere);
+  const r = w.run(['land', 'ceiling1'], { cwd: elsewhere });
+  assert.equal(r.status, 2, r.out);
+  assert.match(r.out, /from the lane worktree: git -C QUOTE/);
+  const named = r.out.split('from the lane worktree')[0].split('\n').filter((l) => l.includes(w.root));
+  assert.ok(named.at(-1)?.includes(path.join(w.root, 'web-ceiling1')), `the last path named above the command is not the worktree:\n${r.out}`);
 }, { name: 'ws $(id)' }));
 
 // ---------------------------------------------------------------- L11: the lock lost while git was working

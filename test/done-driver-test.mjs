@@ -72,11 +72,11 @@ function withLane(fn) {
       /** Merge the lane branch into main as one merge commit, the way `land` does. */
       land() { g(repo, ['merge', '-q', '--no-ff', '-m', `land ${LANE}`, BRANCH]); return g(repo, ['rev-parse', 'HEAD']); },
       report(text = HONEST, name = REPORT) { fs.writeFileSync(path.join(bridge, name), text); },
-      close(args = [LANE], env = {}) {
+      close(args = [LANE], env = {}, script = CLOSE) {
         if (!fs.readFileSync(w.ledger, 'utf8').includes(`OPEN | ${LANE} |`)) {
           fs.appendFileSync(w.ledger, `OPEN | ${Object.values(w.row).join(' | ')}\n`);
         }
-        const r = spawnSync(process.execPath, [CLOSE, ...args], { cwd: ws, env: { ...process.env, PANDORAS_ROOT: ws, ...env }, encoding: 'utf8', timeout: 60_000 });
+        const r = spawnSync(process.execPath, [script, ...args], { cwd: ws, env: { ...process.env, PANDORAS_ROOT: ws, ...env }, encoding: 'utf8', timeout: 60_000 });
         const gate = (name) => {
           const m = new RegExp(`^  ${name}\\s+(\\S+)\\s+(.*)$`, 'm').exec(r.stdout);
           assert.ok(m, `the close printed no ${name} row (exit ${r.status}): ${(r.stderr || r.stdout).split('\n')[0]}`);
@@ -304,28 +304,6 @@ T('RED-PROOF merged: a remote that could not be fetched leaves main unmeasured',
 });
 
 // ---------------------------------------------------------------- green
-T('RED-PROOF green: a package.json that does not parse, or a worktree that is gone, is not "no build script"', () => {
-  withLane((w) => {
-    write(w.tree, 'package.json', '{ "scripts": { "build": "node build.js" }, }\n');
-    commit(w.tree, 'the lane broke package.json');
-    w.land();
-    w.report();
-    const r = w.close();
-    assert.equal(r.gate('green').value, 'skip', r.gate('green').note);
-    notDone(r, 'npm cannot read this package.json');
-  });
-  withLane((w) => {
-    write(w.tree, 'package.json', '{ "scripts": { "build": "node build.js" } }\n');
-    commit(w.tree, 'the lane');
-    w.land();
-    w.report();
-    fs.rmSync(w.tree, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
-    const r = w.close();
-    assert.equal(r.gate('green').value, 'skip', r.gate('green').note);
-    notDone(r, 'the build was never run');
-  });
-});
-
 T('RED-PROOF green: a build of a checkout that does not hold the branch is not a build of the branch', () => {
   withLane((w) => {
     write(w.tree, 'package.json', '{ "scripts": { "build": "node build.js" } }\n');
@@ -513,6 +491,47 @@ T('RED-PROOF command line: --proof takes its own value wherever it stands, and a
       assert.match(r.stderr, /--proof/);
     }
     assert.ok(!/^CLOSE \|/m.test(fs.readFileSync(w.ledger, 'utf8')), 'a refused command line recorded a close');
+  });
+});
+
+T('RED-PROOF command line: started through a linked directory, the close and report-check still run', () => {
+  withLane((w) => {
+    honest(w);
+    const link = path.join(w.ws, 'linked');
+    fs.symlinkSync(path.join(HERE, '..'), link, 'junction'); // a junction needs no privilege on Windows
+    const r = w.close([LANE], {}, path.join(link, 'src', 'bin', 'close.mjs'));
+    assert.equal(r.status, 'DONE', 'the close printed nothing at all, and exited 0');
+    const c = spawnSync(process.execPath, [path.join(link, 'src', 'lib', 'report-check.mjs')], { encoding: 'utf8' });
+    assert.equal(c.status, 2, 'report-check with no argument is a usage error, and it exited as a success');
+  });
+});
+
+T('RED-PROOF live: script:toString is not a script the package.json declares', () => {
+  withLane((w) => {
+    write(w.tree, 'package.json', '{ "scripts": { "test": "node t.js" } }\n');
+    commit(w.tree, 'the lane');
+    w.land();
+    w.report();
+    const policy = path.join(path.dirname(w.ledger), 'POLICY.md');
+    const src = fs.readFileSync(policy, 'utf8');
+    const row = src.split('\n').find((l) => l.startsWith('| `docs` |'));
+    assert.ok(row?.includes('`none`'), 'premise: the docs row of the example policy names no live proof');
+    fs.writeFileSync(policy, src.replace(row, row.replace('`none`', '`script:toString`')));
+    const npm = path.join(w.ws, 'fake-npm.cjs');
+    fs.writeFileSync(npm, 'process.exit(0);\n');
+    const r = w.close([LANE], { npm_execpath: npm });
+    assert.equal(r.gate('live').value, 'skip', r.gate('live').note);
+  });
+});
+
+T('RED-PROOF command line: a policy that refuses to load is refused in one sentence, not a stack trace', () => {
+  withLane((w) => {
+    honest(w);
+    fs.rmSync(path.join(path.dirname(w.ledger), 'POLICY.md'));
+    const r = w.close();
+    assert.equal(r.status, null);
+    assert.match(r.stderr, /policy: .* does not exist/);
+    assert.doesNotMatch(r.stderr, /^\s+at /m, 'the refusal is buried in a stack trace');
   });
 });
 

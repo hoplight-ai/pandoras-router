@@ -29,7 +29,9 @@
 //     on the `exit` event. A process killed by a signal releases nothing; its lock is case (a) above.
 //   - Every state-file write goes through `writeStateFile`, which REFUSES to write unless this process
 //     holds the lock for that root, and writes a temporary sibling then renames it over the target, so
-//     no reader ever sees a half-written file. The two-phase write is `replaceFromIndex` from
+//     no reader ever sees a half-written file. "Holds" is read off the DISK on every write, never
+//     remembered: a holder that was suspended past STALE_MS wakes up believing it still has a lock
+//     somebody else broke and took, and its write is refused by the new holder's name. The two-phase write is `replaceFromIndex` from
 //     lib/atomic.mjs, reused rather than written a second time.
 //
 // WHAT IT DELIBERATELY DOES NOT DO
@@ -45,8 +47,8 @@
 //   - Two narrow windows are named rather than closed. A holder on another host (or one stuck past
 //     STALE_MS) that releases at the very instant a breaker unlinks can lose a newer lock taken in
 //     between; and a breaker that dies holding `.lock.break` is cleared after GUARD_STALE_MS without a
-//     further guard. Both need a locked section to run for minutes, and the longest section this
-//     router has is two small file reads, two small writes and one `git worktree add`.
+//     further guard. Both need a process to stall for that long inside work that takes milliseconds.
+//     A process that loses its lock through either one is refused at its next write, as above.
 //   - It never deletes a lock file whose holder is alive, and it never tells a human to.
 
 import fs from 'node:fs';
@@ -140,13 +142,18 @@ function readHolder(file) {
     raw = fs.readFileSync(file, 'utf8');
     stat = fs.statSync(file);
   } catch (e) {
-    if (e.code === 'ENOENT') return null;
+    // Gone, or unreadable for this instant in the same way a create can be (see
+    // RETRYABLE_CREATE_CODES): nothing to judge, so the caller polls again.
+    if (e.code === 'ENOENT' || RETRYABLE_CREATE_CODES.has(e.code)) return null;
     throw e;
   }
   let holder = null;
   try { holder = JSON.parse(raw); } catch { holder = null; }
   return { raw, holder, mtimeMs: stat.mtimeMs };
 }
+
+/** Is the lock on disk the one this nonce was written into? Gone, replaced or unreadable is no. */
+const isOnDisk = (file, nonce) => readHolder(file)?.holder?.nonce === nonce;
 
 function describe(h) {
   if (!h.holder) return `an unreadable lock file (${Math.round((Date.now() - h.mtimeMs) / 1000)}s old)`;
@@ -181,7 +188,7 @@ function tryBreak(root, judged, why, log) {
   try {
     fd = fs.openSync(guard, 'wx');
   } catch (e) {
-    if (e.code !== 'EEXIST') throw e;
+    if (!RETRYABLE_CREATE_CODES.has(e.code)) throw e;
     try {
       if (Date.now() - fs.statSync(guard).mtimeMs > GUARD_STALE_MS) fs.unlinkSync(guard);
     } catch { /* gone already, or another waiter cleared it */ }
@@ -244,19 +251,35 @@ export function acquireLock(root, { waitMs = WAIT_MS, log = (l) => console.error
   const body = JSON.stringify({ pid: process.pid, host: HOST, at: new Date().toISOString(), by: path.basename(process.argv[1] ?? 'node'), nonce });
   const deadline = Date.now() + waitMs;
   let last = null;
+  let createError = null;
   for (;;) {
     try {
       const fd = fs.openSync(file, 'wx');
       try { fs.writeSync(fd, body); } finally { fs.closeSync(fd); }
-      break;
+      // Created is not yet held. A process stalled between the create and the write leaves an empty
+      // file, which a waiter breaks after UNREADABLE_GRACE_MS; the bytes above then went nowhere.
+      if (isOnDisk(file, nonce)) break;
     } catch (e) {
       if (!RETRYABLE_CREATE_CODES.has(e.code)) throw e;
+      createError = e;
     }
     const h = readHolder(file);
+    if (h?.holder?.nonce === nonce) break; // ours after all: only the read-back above failed
     if (h) {
       last = h;
       const why = staleReason(h);
       if (why && tryBreak(root, h, why, log)) continue;
+    }
+    if (Date.now() >= deadline && !last && createError && createError.code !== 'EEXIST') {
+      // No lock file was ever seen, so there is no holder to name or to wait for: the directory
+      // itself refuses the create.
+      const e = /** @type {LockError} */ (new Error(
+        `lock REFUSED — the router's state lock ${path.relative(root, file)} could not be created: ${createError.message}.`
+        + `\n  Tried for ${Math.round(waitMs / 1000)}s. Nobody holds it, and nothing was written. Check that ${lockDir(root)} is writable.`,
+      ));
+      e.code = 'LOCK_HELD';
+      e.holder = null;
+      throw e;
     }
     if (Date.now() >= deadline) {
       const who = last ? describe(last) : 'a holder that released and was re-taken on every poll';
@@ -305,9 +328,10 @@ export function withLock(root, fn, opts = {}) {
   return out;
 }
 
-/** Does this process hold the lock for `root` right now? */
+/** Does this process hold the lock for `root` right now? Memory says it took it; the disk says it still has it. */
 export function holdsLock(root) {
-  return HELD.has(lockPath(root));
+  const mine = HELD.get(lockPath(root));
+  return Boolean(mine) && isOnDisk(lockPath(root), mine.nonce);
 }
 
 /**
@@ -318,6 +342,18 @@ export function holdsLock(root) {
  * dispatchers happen to collide.
  */
 export function writeStateFile(root, file, text) {
+  if (HELD.has(lockPath(root)) && !holdsLock(root)) {
+    const now = readHolder(lockPath(root));
+    const e = /** @type {LockError} */ (new Error(
+      `lock REFUSED — this process took the router's state lock and has since lost it: it ran past the ${STALE_MS / 1000}s stale bound, so the lock was broken.`
+      + `\n  It is now ${now ? `held by ${describe(now)}` : 'free'}. ${path.basename(file)} was not written, because what this process read may be out of date.`
+      + `\n  Run the command again.`,
+    ));
+    // The same code a caller already prints as a refusal: the lock is not this process's to write under.
+    e.code = 'LOCK_HELD';
+    e.holder = now?.holder ?? null;
+    throw e;
+  }
   if (!holdsLock(root)) {
     throw new Error(`writeStateFile REFUSED — ${file} is router state and this process does not hold ${lockPath(root)}. Wrap the write in withLock.`);
   }

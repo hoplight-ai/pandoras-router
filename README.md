@@ -313,10 +313,11 @@ surprise on the day it matters.
   are Node pattern matchers.** They use Node built-ins only: no bash, no Python. The
   irreversible-action guard refuses what it can see on the command line or in the SQL string: every
   spelling of force-push, branch deletion, worktree removal and history rewrite (`reset --hard`, a
-  rebase or `pull --rebase`, `filter-branch`, `filter-repo`, a reflog expiry), `git clean -f`, `rm`
-  with a recursive and a force flag, schema and unbounded row changes, and a git alias defined on
-  the same line. `git commit --amend` isn't on that list: it's routine until the commit is pushed,
-  and publishing it after that takes a force-push. A command hidden in a script file, a
+  rebase, `filter-branch`, `filter-repo`, a reflog expiry), `git clean -f`, `rm` with a recursive
+  and a force flag, schema and unbounded row changes, and a git alias defined on the same line.
+  **`git pull --rebase` is refused too**, because it's a rebase: use `git pull --no-rebase` or
+  `git pull --ff-only`. `git commit --amend` isn't on that list: it's routine until the commit is
+  pushed, and publishing it after that takes a force-push. A command hidden in a script file, a
   `sh -c "$(cat x)"`, or SQL sent through a file or a stored procedure walks past it. Both guards
   fail closed on input they can't read as a JSON object.
 - **The unlock phrase has no default.** It's a human-confirmation protocol, not a secret: the way a

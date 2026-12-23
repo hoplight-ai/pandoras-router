@@ -6,8 +6,8 @@
 // LOG:            guard-log.jsonl beside this file, one line per refusal, never on a pass.
 //                 (The log is generated at runtime and is not part of the repository.)
 // RUNTIME:        Node built-ins only. No bash, no python3, no dependencies. It was a Bash script
-//                 that piped its input through inline Python; the verdicts are unchanged and the
-//                 assertion suite in test/guards-test.mjs feeds both the same inputs.
+//                 that piped its input through inline Python, and refuses more spellings than that
+//                 script did. The assertion suites are test/guards-test.mjs and test/hooks-*-test.mjs.
 // ──────────────────────────────────────────────────────────────────────────────────────────────
 //
 // THE UNLOCK PHRASE IS A HUMAN-CONFIRMATION PROTOCOL, AND IT HAS NO DEFAULT. Set
@@ -31,7 +31,8 @@
 // a guard that fires on ordinary work gets muted within a week.
 //
 // STILL GATED, and deliberately so: none of these are undone by a commit.
-//   force-push (every spelling: --force, -f, -fu, +refspec, --force-with-lease, --mirror)
+//   force-push (every spelling: --force, -f, -fu, +refspec, --force-with-lease, --mirror, and any
+//   shortening of a long option that git itself accepts, here and below)
 //   branch deletion (local: `branch` with -d/-D/--delete or a combined flag, `update-ref -d`; remote:
 //   `push` with -d/--delete, a `:branch` refspec or --prune), worktree removal
 //   history rewrites (reset --hard, rebase and `pull --rebase`, filter-branch, filter-repo, reflog
@@ -138,6 +139,8 @@ function hasNarrowWhere(s) {
 const ROW_CHANGE = / (delete +from|update [^=]*? set) /i;
 // Always true whatever the row holds, as the first condition or after an OR.
 const TRIVIAL_WHERE = /\W(where|or)[ (]+(true|([\w.']+) *= *\3)( |\)|$)/i;
+// A temporary table or view is gone when its session ends, so making one leaves nothing to undo.
+const SCHEMA_CREATE = /^ *create (?!(or replace )?((local|global) )?temp(orary)? )/i;
 function sqlDanger(sql) {
   const text = sql.replace(/'((?:[^']|'')*)'|"[^"]*"|--[^\n]*|\/\*[\s\S]*?\*\//g, (m, held) =>
     (held !== undefined ? `'${Buffer.from(held).toString('hex')}'` : m[0] === '"' ? m : ' '));
@@ -150,17 +153,28 @@ function sqlDanger(sql) {
       rest = rest.replace(/\(([^()]*)\)/g, (_, inner) => { parts.push(` ${inner} `); return ' '; });
     }
     return [...parts, rest].some((p) => /\W(drop|truncate|alter|grant|revoke)\W/i.test(p)
-      || /^ *create /i.test(p) || (ROW_CHANGE.test(p) && !hasNarrowWhere(p)));
+      || SCHEMA_CREATE.test(p) || (ROW_CHANGE.test(p) && !hasNarrowWhere(p)));
   });
 }
-/** The SQL a psql command line carries: each quoted value, and what is left once those are lifted out. */
+/**
+ * The SQL a psql command line carries: each quoted value, and what is left once those are lifted out.
+ * A lifted value leaves a word behind, so a heredoc's `update "Users" set` still names a table. After
+ * the last psql, what a `grep` is looking for is not SQL; and in the leftover text, which is mostly
+ * shell, a schema verb counts only with a word after it: `-f sql/alter.sql` and `> grant.txt` are names.
+ */
 function sqlInShell(cmd) {
-  const values = [];
-  const rest = cmd.replace(/<<-?\s*["']?\w+["']?/g, ' ; ').replace(/"((?:\\.|[^"\\])*)"|'([^']*)'/g, (_, dq, sq) => {
-    values.push(dq !== undefined ? dq.replace(/\\(.)/g, '$1') : sq);
-    return ' ';
+  const values = new Map();
+  const lifted = cmd.replace(/(?<!<)<<(?!<)-?\s*["']?\w+["']?/g, ' ; ').replace(/"((?:\\.|[^"\\])*)"|'([^']*)'/g, (_, dq, sq) => {
+    const value = dq !== undefined ? dq.replace(/\\(.)/g, '$1') : sq;
+    const word = `q${Buffer.from(value).toString('hex')}_`;
+    values.set(word, value);
+    return ` ${word} `;
   });
-  return [...values, rest].some(sqlDanger);
+  const at = lifted.lastIndexOf('psql');
+  const last = at < 0 ? lifted.length : at;   // a quoted path to psql is itself lifted: skip nothing
+  const rest = lifted.slice(0, last) + lifted.slice(last).replace(/([|;&]\s*)(e?grep|rg)\s[^|;&\n]*/g, '$1');
+  const given = [...values].filter(([word]) => rest.includes(word)).map(([, value]) => value);
+  return [...given, rest.replace(/(\W)(drop|truncate|alter|grant|revoke)(?!\s+\w)/gi, '$1')].some(sqlDanger);
 }
 
 // Any git global option may sit between `git` and the verb: `-C <dir>`, `--no-pager`, `-c k=v`,
@@ -229,11 +243,12 @@ if (TOOL.includes('apply_migration')) {
   const FORMS = shellForms(CMD);
   const seen = (re) => FORMS.some((form) => re.test(form));
   const git = (tail) => seen(new RegExp(`${G} +${tail}`));
-  // history rewrites / force pushes / deletions
-  if (git('push[^|;&]*(--force|--force-with-lease|--delete|--mirror|--prune| :|( |^)-[a-zA-Z]*[fd][a-zA-Z]*( |$)| \\+[^ ])')) DANGER = true;
-  if (git('(reset +([^|;&]* )?--hard|rebase|filter-branch|filter-repo|reflog +(delete|expire))')) DANGER = true;
-  if (git('pull +([^|;&]* )?(--rebase(=[^f ][^ ]*)?|-[a-z]*r)( |$)')) DANGER = true;   // every value but `false`
-  if (git('branch( +[^|;&]*)? +(--delete|-[a-zA-Z]*[dD][a-zA-Z]*)( |$)')) DANGER = true;
+  // history rewrites / force pushes / deletions. Git takes any unambiguous start of a long option, so
+  // the options below are matched from the shortest one it accepts: `--del`, `--mir`, `--har`, `--reb`.
+  if (git('push[^|;&]*(--force|--force-with-lease|--delete|--mirror|--prune| --(de|m|pru)[a-z]*( |$)| :|( |^)-[a-zA-Z0-9]*[fd][a-zA-Z0-9]*( |$)| \\+[^ ])')) DANGER = true;
+  if (git('(reset +([^|;&]* )?(--hard|--ha?r?( |$))|rebase|filter-branch|filter-repo|reflog +(delete|expire))')) DANGER = true;
+  if (git('pull +([^|;&]* )?(--reb[a-z]*(=[^f ][^ ]*)?|-[a-z0-9]*r)( |$)')) DANGER = true;   // every value but `false`
+  if (git('branch( +[^|;&]*)? +(--d[a-z]*|-[a-zA-Z]*[dD][a-zA-Z]*)( |$)')) DANGER = true;
   if (git('update-ref +([^|;&]* )?(-d|--delete)( |$)')) DANGER = true;
   if (git('worktree +remove')) DANGER = true;
   if (git('clean +[^|;&]*-[a-zA-Z]*f')) DANGER = true;
@@ -248,24 +263,29 @@ if (TOOL.includes('apply_migration')) {
   // forced recursive delete and was refused. A guard that refuses two ordinary commands teaches
   // people to reach for the unlock phrase, which is worse than the delete it was meant to stop.
   const rmSegs = FORMS.flatMap((form) => [...form.matchAll(/(^|[^A-Za-z0-9_-])rm(\.exe)? +[^|;&]*/g)].map((m) => m[0]));
-  if (rmSegs.some((s) => /( |^)(-[a-zA-Z]*[rR][a-zA-Z]*|--recursive)( |$)/.test(s)
-      && /( |^)(-[a-zA-Z]*f[a-zA-Z]*|--force)( |$)/.test(s))) DANGER = true;
+  if (rmSegs.some((s) => /( |^)(-[a-zA-Z]*[rR][a-zA-Z]*|--r[a-z]*)( |$)/.test(s)
+      && /( |^)(-[a-zA-Z]*f[a-zA-Z]*|--f[a-z]*)( |$)/.test(s))) DANGER = true;
   // schema against a live database
   if (seen(/(db push|db reset|migration up|migrate deploy|(projects|branches) +(delete|rm))/)) DANGER = true;
   if (/psql[^|;&]*(drop|truncate|delete +from)/i.test(CMD)) DANGER = true;
   // The line above stops at the first `;` or newline. When psql is really being run (it starts a
-  // command, or is handed a statement with -c), the SQL on the line answers to the same rules as
+  // command, with or without a wrapper such as sudo or docker before it, or is handed a statement by -c,
+  // a heredoc or a here-string), the SQL on the line answers to the same rules as
   // `execute_sql` does. A search for the word psql is neither.
   if (seen(/([;&|(`] |^ ?)((sudo|env|command|\w+=[^ ]*) )*([^ ]*\/)?psql(\.exe)? |psql(\.exe)? ([^|;&]* )?(-[a-zA-Z]*c|--command)[ =]/)
-      && sqlInShell(blank(str(TI.command)))) DANGER = true;
+      || seen(/([;&|(`] |^ ?)(sudo|env|command|time|timeout|nice|npx|docker|podman|kubectl)( [^|;&]*)?[ /]psql(\.exe)? |psql(\.exe)? ([^|;&]* )?< ?</)) {
+    if (sqlInShell(blank(str(TI.command)))) DANGER = true;
+  }
 }
 if (!DANGER) process.exit(0);
 
 // THE TRANSCRIPT RULE. The phrase counts only as the WHOLE trimmed text of a user message, or as a
 // line by itself inside one: never a substring of a sentence. Harness-injected (isMeta) records and
-// assistant records are not a person typing, and neither are two kinds of record that carry type
+// assistant records are not a person typing, and neither are these records that carry type
 // `user`: the prompt an agent wrote for a subagent (isSidechain) and the summary the model wrote of
-// the session so far (isCompactSummary). A record that does not parse is skipped, as before.
+// the session so far (isCompactSummary). Nor is a record whose `origin` names anything but a human, or
+// one that is a background task's report, whose text is whatever that task printed. A record that does
+// not parse is skipped, as before.
 // Python's str.splitlines() split on more than \n and \r; the same set is used here so a phrase
 // on its own line is found in exactly the same places. The two Unicode separators (U+2028 and
 // U+2029) are built from char codes because a literal one inside a regex is a line break in JS
@@ -281,12 +301,14 @@ function transcriptUnlocks(file, phrase) {
     let o;
     try { o = JSON.parse(line); } catch { continue; }
     if (!o || typeof o !== 'object' || o.type !== 'user' || o.isMeta || o.isSidechain || o.isCompactSummary) continue;
+    if (o.origin?.kind && o.origin.kind !== 'human') continue;
     const c = (o.message && typeof o.message === 'object') ? o.message.content : undefined;
     let txt = '';
     if (typeof c === 'string') txt = c;
     else if (Array.isArray(c)) {
       txt = c.map((b) => (b && typeof b === 'object' && !Array.isArray(b) ? str(b.text) : '')).join(' ');
     }
+    if (/^\s*<task-notification>/.test(txt)) continue;
     if (txt.trim() === phrase) return true;
     if (txt.split(LINE_BREAK).some((l) => l.trim() === phrase)) return true;
   }

@@ -6,8 +6,9 @@
 // LOG:            guard-log.jsonl beside this file, one line per refusal, never on a pass.
 //                 (The log is generated at runtime and is not part of the repository.)
 // RUNTIME:        Node built-ins only. No bash, no python3, no dependencies. It was a Bash script
-//                 that piped its input through inline Python; the verdicts are unchanged and the
-//                 assertion suite in test/guards-test.mjs feeds both the same inputs.
+//                 that piped its input through inline Python, and refuses paths that script let past
+//                 (a link to the bridge, a relative path). The assertion suites are test/guards-test.mjs
+//                 and test/hooks-unlock-paths-test.mjs.
 // ──────────────────────────────────────────────────────────────────────────────────────────────
 // Refuses a Write that would land on top of an existing report on the handoff bridge.
 //

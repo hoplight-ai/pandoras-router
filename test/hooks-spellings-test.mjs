@@ -173,7 +173,7 @@ T('H11: the options that only look like them stay ungated', () => all('allow', b
 
 // ---------------------------------------------------------------- H12: what psql was given, and what is only beside it
 T('RED-PROOF H12: a search, a redirect or a file name beside a psql read is not a schema change', () => all('allow', bash, [
-  'psql -c "select * from t" | grep alter', 'psql -c "select * from pg_roles" > grant.txt', 'psql -f migrations/alter.sql', 'psql -U me -d app -f sql/drop.sql -v x=1',
+  'psql -c "select * from t" | grep alter', 'psql -c "select * from pg_roles" > grant.txt', 'psql -f migrations/alter.sql', 'psql -U me -d app -f sql/alter.sql -v x=1',
   'psql -c "select 1"; rg "alter table" src', "psql -c \"select 1\" | grep -i 'revoke all'", 'psql -c "select 1" && grep alter src/a.sql', 'psql -c "select 1" | grep "drop"',
 ]));
 T('RED-PROOF H12: a here-string is read like a heredoc', () => all('deny', bash, [

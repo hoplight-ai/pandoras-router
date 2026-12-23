@@ -440,7 +440,9 @@ function main() {
   if (args.includes('--json')) console.log(JSON.stringify({ cards: r.cards, skipped: r.skipped.map((s) => ({ ...s, brief: s.brief.file })), refused: r.refused }, null, 2));
   else console.log(render(r));
   const fail = r.refused.length + r.skipped.filter((s) => s.why === 'PARSE-FAIL' || s.why === 'NO-POLICY').length;
-  process.exit(args.includes('--strict') && fail ? 1 : 0);
+  // Set, never process.exit(): exiting drops whatever a pipe has not taken yet, and a long board piped
+  // to another program arrived cut off with exit code 0.
+  process.exitCode = args.includes('--strict') && fail ? 1 : 0;
 }
 
 // Both sides with links resolved: Node resolves them in import.meta.url and not in argv[1], so started

@@ -206,21 +206,53 @@ export function allocate({ briefs, policy, claims, repoState = new Map(), existi
       if (heldWriters.length) blockedBy = { chat: heldWriters[0].chat, session: heldWriters[0].session ?? null, ageH: heldWriters[0].ageH ?? 0 };
     }
 
-    // 2. A slot is free, but a held claim may still overlap this scope (see heldScope). Undeclared
-    //    never means "probably fine". A held lane whose scope touches an exclusive path is widened the
-    //    same way this lane's is — exclusivity binds in both directions.
-    if (!firesAfter) {
-      for (const h of held) {
-        const hs = applyExclusive(heldScope(h), exclusiveSet).scope;
-        const x = scopesIntersect(effScope, hs);
-        if (x.intersects) {
-          blockedBy = { chat: h.chat, session: h.session ?? null, ageH: h.ageH ?? 0 };
-          firesAfter = scopeOfSession.has(keyOf(repo, h.session))
-            ? `active claim "${h.chat}" — scopes overlap at ${x.pairs.slice(0, 3).map(([p, q]) => (p === q ? p : `${p} ~ ${q}`)).join(', ')}`
-            : `active claim "${h.chat}" [${h.session || 'no session field'}] — it has no OPEN record in LANES.md, so its file scope is unknown and reads as the whole repo`;
-          break;
-        }
+    // 2. EVERY LIVE HOLDER IS NAMED, whatever is already in the way. `--queued` overrides the reason the
+    //    dispatcher was shown, so an overlap left out of that reason is one nobody decided to override:
+    //    a lane reopened past CLOSED-UNRENAMED went live beside a claim on its own file that neither the
+    //    refusal nor the ledger mentioned. Naming all of them also makes the re-check under the lock
+    //    compare all of them. A claim that overlaps nothing is not a reason and is not added.
+    //
+    //    `blockedBy` stays with the FIRST reason. lane-open answers it with the holder's details in
+    //    place of the reason text, so filling it in behind a date or a close would hide that date or close.
+    const named = new Set();
+    const alsoHeldBy = (h, reason) => {
+      if (!firesAfter) blockedBy = { chat: h.chat, session: h.session ?? null, ageH: h.ageH ?? 0 };
+      firesAfter = firesAfter ? `${firesAfter.replace(/\.$/, '')}; also ${reason}` : reason;
+      named.add(h);
+    };
+
+    // 2a. A held claim that overlaps this scope (see heldScope). Undeclared never means "probably
+    //     fine". A held lane whose scope touches an exclusive path is widened the same way this lane's
+    //     is — exclusivity binds in both directions.
+    for (const h of held) {
+      const x = scopesIntersect(effScope, applyExclusive(heldScope(h), exclusiveSet).scope);
+      if (!x.intersects) continue;
+      alsoHeldBy(h, scopeOfSession.has(keyOf(repo, h.session))
+        ? `active claim "${h.chat}" — scopes overlap at ${overlapAt(x)}`
+        : `active claim "${h.chat}" [${h.session || 'no session field'}] — it has no OPEN record in LANES.md, so its file scope is unknown and reads as the whole repo`);
+    }
+
+    // 2b. The workspace root CONTAINS the repos, so a root lane naming `web/src/a.ts` and a web lane
+    //     naming `src/a.ts` write one file from two rows of the policy table. Compared from the root,
+    //     in both directions. A root lane that names no repo path (its own files, or an undeclared
+    //     scope, which is the root's own files) holds nothing inside a repo.
+    const acrossRoot = repo === ROOT_KEY ? [...policy.repos.keys()].filter((r) => r !== ROOT_KEY) : [ROOT_KEY];
+    const fromHere = seenFromRoot(repo, effScope);
+    for (const other of acrossRoot) {
+      for (const h of heldIn(other)) {
+        const x = scopesIntersect(fromHere, seenFromRoot(other, applyExclusive(heldScope(h), exclusiveOf(other)).scope));
+        if (x.intersects) alsoHeldBy(h, `active claim "${h.chat}" on ${other} — seen from the workspace root, scopes overlap at ${overlapAt(x)}`);
       }
+    }
+
+    // 2c. ONE LANE ID IS ONE LANE, in every repo. The id names the branch, the worktree, the session a
+    //     close releases claims by, and the ledger record, so a second lane under it replaces the first
+    //     one's OPEN row and either close releases both claims. It also catches the lane's own brief: a
+    //     `Touches: none` lane overlaps nobody, itself included, and was offered again while it ran.
+    const oneLaneId = 'one lane id is one branch, one worktree and one ledger record. If this is different work, rename its brief so the name carries an id of its own';
+    for (const h of [...policy.repos.keys()].flatMap(heldIn)) {
+      if (h.session !== sessionIdFor(lane) || named.has(h)) continue;
+      alsoHeldBy(h, `active claim "${h.chat}" [${h.session}] — lane ${lane} is already open on ${h.repo}, and ${oneLaneId}`);
     }
 
     // 3. Scope intersection against every card already emitted to run NOW in this repo, using the
@@ -240,7 +272,7 @@ export function allocate({ briefs, policy, claims, repoState = new Map(), existi
           // in different exclusive directories, for instance. The exclusivity is asserted against
           // the exclusive SET rather than against `guarded.widened`, so a pair that was widened
           // but collides somewhere else is described by where it actually collides.
-          const overlap = x.pairs.slice(0, 3).map(([p, q]) => (p === q ? p : `${p} ~ ${q}`)).join(', ');
+          const overlap = overlapAt(x);
           const onExclusive = x.pairs.some(([p, q]) => exclusiveSet.includes(p) || exclusiveSet.includes(q));
           const why = onExclusive
             ? `scopes overlap at the EXCLUSIVE path ${overlap} — global machinery both lanes would write, so they serialize AT THAT PATH. The rest of ${repo} stays open to other lanes`
@@ -251,41 +283,19 @@ export function allocate({ briefs, policy, claims, repoState = new Map(), existi
       }
     }
 
-    // 4. The workspace root CONTAINS the repos, so a root lane naming `web/src/a.ts` and a web lane
-    //    naming `src/a.ts` write one file from two rows of the policy table. Compared from the root,
-    //    in both directions. A root lane that names no repo path (its own files, or an undeclared
-    //    scope, which is the root's own files) holds nothing inside a repo.
+    // 4. The two cross-repo rules above, against cards already emitted to run NOW: a root lane and a
+    //    repo lane on one file, then two briefs whose names give one lane id.
     if (!firesAfter) {
-      const others = repo === ROOT_KEY ? [...policy.repos.keys()].filter((r) => r !== ROOT_KEY) : [ROOT_KEY];
-      for (const other of others) {
-        const writers = [
-          ...heldIn(other).map((h) => ({ name: `active claim "${h.chat}"`, claim: h, scope: applyExclusive(heldScope(h), exclusiveOf(other)).scope })),
-          ...(emittedByRepo.get(other) ?? []).filter((c) => !c.firesAfter).map((c) => ({ name: `lane ${c.lane}`, claim: null, scope: c.guardScope })),
-        ];
-        for (const w of writers) {
-          const x = scopesIntersect(seenFromRoot(repo, effScope), seenFromRoot(other, w.scope));
-          if (!x.intersects || firesAfter) continue;
-          if (w.claim) blockedBy = { chat: w.claim.chat, session: w.claim.session ?? null, ageH: w.claim.ageH ?? 0 };
-          firesAfter = `${w.name} on ${other} — seen from the workspace root, scopes overlap at ${x.pairs.slice(0, 3).map(([p, q]) => (p === q ? p : `${p} ~ ${q}`)).join(', ')}`;
-        }
+      for (const c of acrossRoot.flatMap((other) => emittedByRepo.get(other) ?? []).filter((o) => !o.firesAfter)) {
+        const x = scopesIntersect(fromHere, seenFromRoot(c.repo, c.guardScope));
+        if (!x.intersects) continue;
+        firesAfter = `lane ${c.lane} on ${c.repo} — seen from the workspace root, scopes overlap at ${overlapAt(x)}`;
+        break;
       }
     }
-
-    // 5. ONE LANE ID IS ONE LANE, in every repo. The id names the branch, the worktree, the session a
-    //    close releases claims by, and the ledger record, so a second lane under it replaces the first
-    //    one's OPEN row and either close releases both claims. It also catches the lane's own brief: a
-    //    `Touches: none` lane overlaps nobody, itself included, and was offered again while it ran.
     if (!firesAfter) {
-      const session = sessionIdFor(lane);
-      const own = [...policy.repos.keys()].flatMap(heldIn).find((c) => c.session === session);
       const twin = cards.find((c) => c.lane === lane && !c.firesAfter);
-      const why = 'one lane id is one branch, one worktree and one ledger record. If this is different work, rename its brief so the name carries an id of its own';
-      if (own) {
-        blockedBy = { chat: own.chat, session: own.session, ageH: own.ageH ?? 0 };
-        firesAfter = `active claim "${own.chat}" [${own.session}] — lane ${lane} is already open on ${own.repo}, and ${why}`;
-      } else if (twin) {
-        firesAfter = `lane ${lane} (${twin.brief}, on ${twin.repo}) — both filenames give the lane id "${lane}", and ${why}`;
-      }
+      if (twin) firesAfter = `lane ${lane} (${twin.brief}, on ${twin.repo}) — both filenames give the lane id "${lane}", and ${oneLaneId}`;
     }
 
     let report = reportFor(date, repo, lane, slug);
@@ -340,6 +350,9 @@ export function allocate({ briefs, policy, claims, repoState = new Map(), existi
 
   return { cards, skipped, truncated };
 }
+
+/** Where two scopes meet, for a reason line: the first three pairs, one name when both sides agree. */
+const overlapAt = (x) => x.pairs.slice(0, 3).map(([p, q]) => (p === q ? p : `${p} ~ ${q}`)).join(', ');
 
 /** A repo's scope as paths from the workspace root, where a root lane and a repo lane can be compared. */
 const seenFromRoot = (repo, scope) =>

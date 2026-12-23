@@ -108,8 +108,8 @@ a signal or unable to start is also `skip`.
 
 The driver runs the string form's simplest shape when the verify column says `string`. If the
 liveness row's `expect` is set, the body must contain it; if `expect` is `-`, a 200 alone passes,
-because that is what the policy asked for.
-Either way the yes carries the best-effort caveat. The driver applies no novelty rule: a string
+because that is what the policy asked for. A `--proof` that is only whitespace is refused before any
+gate runs, since every page carries it. Either way the yes carries the best-effort caveat. The driver applies no novelty rule: a string
 that was already on main passes if it is served.
 
 The library's `proofStringNovel` is the rule reviewers asked about. It refuses a proof string
@@ -163,7 +163,9 @@ itself is left to a driver outside this repository.
 The probe is not sent bare. If the row names an environment variable that is unset or empty, the
 result is `skip` naming the variable, because grading the resulting 401 would measure the
 credential rather than the deployment. If the variable's name does not start with `PANDORAS_`
-(configurable), its value is never read and the probe is not sent, also `skip`. A credential value
+(configurable), its value is never read and the probe is not sent, also `skip`. A value holding a
+line break, or any other character an HTTP header cannot carry, is a third `skip` naming the
+variable: the HTTP client would refuse it and quote it back in its error. A credential value
 never appears in a verdict or an error; the test suite asserts that.
 
 ## A redirect when a credential is attached

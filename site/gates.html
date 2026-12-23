@@ -277,8 +277,9 @@
         touched in three trees: the merge base, the branch, and <code>origin/main</code>. Not git
         ancestry, because a squash merge copies a branch's changes onto main and throws the commit
         fingerprints away, so <code>git branch --merged</code> says "not merged" about work that's fully
-        shipped. A lane with no branch, running in place on a target that isn't a git repository, records
-        <code>n/a</code>.</p>
+        shipped. A landing that was reverted since, or work left uncommitted in the lane's worktree, is
+        not on main either. A lane with no branch, running in place on a target that isn't a git
+        repository, records <code>n/a</code>.</p>
 
         <h3>green</h3>
 

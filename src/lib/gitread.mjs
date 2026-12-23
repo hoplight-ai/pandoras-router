@@ -23,12 +23,17 @@ import { ROOT_KEY } from './root.mjs';
 // safe on every subcommand used here, and safe on writing subcommands too, because it suppresses
 // only the OPTIONAL lock, never one a real write needs.
 export function git(dir, args) {
+  return gitRaw(dir, args)?.trim() ?? null;
+}
+
+/** The same read with git's output untouched: a `-z` list of paths, where a leading space is a name. */
+export function gitRaw(dir, args) {
   try {
     return execFileSync('git', ['-C', dir, '--no-optional-locks', ...args], {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
       maxBuffer: 32 * 1024 * 1024,
-    }).trim();
+    });
   } catch {
     return null;
   }

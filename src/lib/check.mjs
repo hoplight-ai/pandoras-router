@@ -16,10 +16,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { loadPolicy, policyFile } from './policy.mjs';
-import { loadPrefixes, prefixFile, classifyBridge } from './prefixes.mjs';
+import { loadPrefixes, prefixFile, classifyBridge, editDistanceAtMostOne } from './prefixes.mjs';
+import { readTable, isMarker, tableUnder } from './md-table.mjs';
 import { readClaims, CLAIM_ACTIVE_HOURS, sameLaneTwice, claimsFile } from './claims.mjs';
 import { readLanes, lanesFile, closedUnrenamedVerdict } from './lanes.mjs';
 import { laneIdFor } from './naming.mjs';
+import { DEFAULT_ENV_PREFIX } from './liveness.mjs';
 
 const PKG_NAME = 'pandoras-router';
 const ORPHAN_OPEN_HOURS = 48;
@@ -44,16 +46,65 @@ export function checkWorkspace(root) {
   const problems = [];
   const counts = { reposChecked: 0, bridgeFilesChecked: 0, claimLinesChecked: 0, laneRecordsChecked: 0 };
 
-  checkPolicy(root, problems, counts);
+  const policy = checkPolicy(root, problems, counts);
   const prefixResult = checkPrefixes(root, problems, counts);
-  checkClaims(root, problems, counts);
-  checkLanes(root, problems, counts, prefixResult);
+  guarded(root, claimsFile(root), problems, () => checkClaims(root, problems, counts, policy));
+  guarded(root, lanesFile(root), problems, () => checkLanes(root, problems, counts, prefixResult));
   checkShape(root, problems);
 
   return { problems, counts };
 }
 
+/** A state file that is there and cannot be read (a directory, no permission) is a problem line too. */
+function guarded(root, full, problems, fn) {
+  try {
+    fn();
+  } catch (e) {
+    problems.push({ file: rel(root, full), severity: 'error', message: `could not be read: ${e.message}` });
+  }
+}
+
 // ---------------------------------------------------------------------------------------------- POLICY.md
+
+/** Every table loadPolicy reads. A marker naming anything else is read by nothing. */
+const POLICY_TABLES = ['seats', 'repos', 'surfaces', 'liveness', 'exclusive', 'traps', 'ownership', 'env', 'models'];
+
+/**
+ * MISSPELLINGS LOADPOLICY CANNOT SEE. Every table but `repos` is optional, and so is the `build`
+ * column, so a misspelled marker or column heading looks to the loader exactly like one nobody
+ * wrote: the exclusive paths are not held, the declared build is not run, and nothing complains.
+ */
+function checkPolicySpelling(text, file, problems) {
+  for (const m of text.matchAll(/<!--(.*?)-->/g)) {
+    if (!meantAsMarker(m[1]) || !isMarker(text, m) || !tableUnder(text, m)) continue;
+    problems.push({
+      file,
+      severity: 'error',
+      message: `the marker ${m[0]} is not one the router reads, so the table under it does nothing. A marker is <!-- table: NAME -->, with NAME one of ${POLICY_TABLES.join(', ')}`,
+    });
+  }
+  const columns = Object.keys(readTable(text, 'repos')[0]);
+  const near = columns.includes('build') ? null : columns.find((c) => editDistanceAtMostOne(c, 'build'));
+  if (near) {
+    problems.push({ file, severity: 'error', message: `the repos table has a column "${near}" and no "build", so every repo is built with npm and the commands in it are never run. Name the column "build"` });
+  }
+}
+
+/**
+ * Whether a comment's text was meant as a marker and is not one the router reads: `table:` with a name
+ * it does not know, `table` misspelled or missing its colon, or a table's name with nothing else. A
+ * comment that only begins with the word, like "table of contents", was not.
+ */
+function meantAsMarker(comment) {
+  const text = comment.trim().toLowerCase();
+  if (POLICY_TABLES.includes(text)) return true;
+  const m = /^([a-z]+)\s*([:=]?)\s*(.*)$/.exec(text);
+  if (!m) return false;
+  const [, word, colon, name] = m;
+  if (word === 'table' && /^table:/.test(text) && POLICY_TABLES.includes(name)) return false;
+  const saysTable = word === 'tables' || editDistanceAtMostOne(word, 'table') || [...word].sort().join('') === 'abelt';
+  return saysTable && (colon !== '' || POLICY_TABLES.some((t) => editDistanceAtMostOne(name, t)));
+}
 
 function checkPolicy(root, problems, counts) {
   const file = rel(root, policyFile(root));
@@ -66,8 +117,9 @@ function checkPolicy(root, problems, counts) {
     // this reports exactly that one; a workspace with several policy defects surfaces them one fix
     // at a time, the same way `loadPolicy` already forces a reader to.
     problems.push({ file, severity: 'error', message: e.message });
-    return;
+    return null;
   }
+  checkPolicySpelling(fs.readFileSync(policyFile(root), 'utf8'), file, problems);
   for (const r of policy.repos.values()) {
     counts.reposChecked++;
     if (r.url && r.verify.kind === 'none') {
@@ -77,7 +129,18 @@ function checkPolicy(root, problems, counts) {
         message: `repo "${r.repo}" has a url (${r.url}) but verify is "none" — nothing can ever prove a deploy to it; set a verify form or drop the url`,
       });
     }
+    // Two rows that load and can never work: the close would skip its live gate every time, so no
+    // lane in the repo could ever grade DONE.
+    if (!r.url && (r.verify.kind === 'sha' || r.verify.kind === 'header')) {
+      problems.push({ file, severity: 'error', message: `repo "${r.repo}" is proved by a ${r.verify.kind} echo and has no url to ask, so its live gate can only ever skip; name the url` });
+    }
+    // Only these three forms read the liveness row's credential.
+    const envVar = ['string', 'sha', 'header'].includes(r.verify.kind) ? r.liveness?.auth?.envVar : null;
+    if (envVar && !envVar.startsWith(DEFAULT_ENV_PREFIX)) {
+      problems.push({ file, severity: 'error', message: `liveness row for "${r.repo}" reads its credential from ${envVar}, and the probe only reads a variable whose name starts with ${DEFAULT_ENV_PREFIX}, so its live gate can only ever skip` });
+    }
   }
+  return policy;
 }
 
 // ---------------------------------------------------------------------------------------------- PREFIXES.md
@@ -114,7 +177,7 @@ function checkPrefixes(root, problems, counts) {
 
 // ---------------------------------------------------------------------------------------------- CLAIMS.md
 
-function checkClaims(root, problems, counts) {
+function checkClaims(root, problems, counts, policy) {
   const file = rel(root, claimsFile(root));
   const { rows } = readClaims(root);
   const repos = new Set();
@@ -125,6 +188,10 @@ function checkClaims(root, problems, counts) {
       continue;
     }
     repos.add(row.repo);
+    // A claim is matched to its repo by exact name. `*` is a declared sweep's "every repo".
+    if (policy && !policy.repos.has(row.repo) && !(row.isSweep && row.repo === '*')) {
+      problems.push({ file, severity: 'error', message: `line ${row.lineNo}: claim names "${row.repo}", which is not in the repos table of POLICY.md, so it holds nothing ("${row.chat}")` });
+    }
     if (row.stale) {
       problems.push({
         file,
@@ -152,7 +219,7 @@ function checkClaims(root, problems, counts) {
 // Minimum field count per record kind, mirroring parseLanes' own thresholds (lib/lanes.mjs) exactly
 // — a line short of these is silently dropped by parseLanes rather than surfaced, which is the gap
 // this raw scan exists to close.
-const RECORD_MIN_FIELDS = { OPEN: 10, CLOSE: 9, LAND: 9, NOTE: 3, KIND: 3 };
+const RECORD_MIN_FIELDS = { OPEN: 10, CLOSE: 9, LAND: 9, REVERT: 7, NOTE: 3, KIND: 3 };
 
 function checkLanesFieldCounts(root, file, problems) {
   const full = lanesFile(root);

@@ -11,6 +11,8 @@
 //   1. status      DONE, BLOCKED or PARTIAL appears in the report block.
 //                  Missing → "no status word → treat as PARTIAL". That is the
 //                  standing rule (the project rules file), not an invention here. FAIL.
+//                  A DONE the report takes back (NOT DONE, 80% DONE, DONE?, an unmade
+//                  template choice, a lower STATUS: line elsewhere) reads PARTIAL.
 //   2. done-honest HEURISTIC, WARN ONLY, NEVER FAILS. If the status is DONE and the
 //                  file also admits a skipped / barred / deferred / could-not step
 //                  next to a scope item, a human should read it. "deliberately not
@@ -24,7 +26,8 @@
 //                  dated 2026-08-08 or later; earlier files are reported and never
 //                  failed. An `Evidence:` line inside the block is check 4's, not a
 //                  receipt here.
-//   4. evidence    An `Evidence:` line (or `## Evidence` heading) exists.
+//   4. evidence    An `Evidence:` line (or `## Evidence` heading) exists and carries
+//                  something other than a placeholder.
 //   5. name-status WARN ONLY, and one check beyond the four the brief asked for:
 //                  the filename's lifecycle prefix disagrees with the body's status
 //                  word. It never fails — the project rules file is explicit that the STATUS word
@@ -103,20 +106,73 @@ function fencedBlocks(lines) {
 // receipts; a quoted transcript has the status word and no bullets. Measured across the whole
 // bridge before it shipped — 325 files, verdicts compared file by file, no file moved except the
 // one this repaired. lib/findings.mjs carries the same rule for the same reason.
+const hasBullet = (lines, b) => lines.slice(b.start, b.end).some((l) => /^\s*[-*]\s+\S/.test(l));
+
 function reportFence(lines) {
   const candidates = fencedBlocks(lines).filter((b) => STATUS_WORDS.test(lines.slice(b.start, b.end).join('\n')));
   if (!candidates.length) return null;
-  const withBullets = candidates.filter((b) => lines.slice(b.start, b.end).some((l) => /^\s*[-*]\s+\S/.test(l)));
+  const withBullets = candidates.filter((b) => hasBullet(lines, b));
   const pick = withBullets.length ? withBullets : candidates;
   return pick[pick.length - 1];
 }
 
+// THE WORD ALONE IS NOT THE CLAIM. `STATUS: NOT DONE`, `80% DONE`, `DONE?` and the template's own
+// `DONE | PARTIAL | BLOCKED` all contain the word DONE and none of them says it. Each reads PARTIAL,
+// the same standing rule a report with no status word gets.
+const DONE_TAKEN_BACK = [
+  /(?:\bnot|n['\u2019]t|\bnever|\bnearly|\balmost|\bmostly|\bpartly|\bhalf|(?<!\d)\d{1,2}(?:\.\d+)?\s*%)[\s*_-]+(?:(?:yet|quite|fully|entirely|all)[\s*_-]+)*DONE\b/i,
+  /\bDONE[\s*_]*\?/,
+  /\bDONE[\s*_]*(?:[|/]|\bor\b)[\s*_]*(?:PARTIAL|BLOCKED)\b/,
+  /\b(?:PARTIAL|BLOCKED)[\s*_]*(?:[|/]|\bor\b)[\s*_]*(?:DONE|(?:PARTIAL|BLOCKED)[\s*_]*(?:[|/]|\bor\b)[\s*_]*DONE)\b/,
+];
+
+/** The status one line declares: its first status word, unless the line takes a DONE back. */
+function wordOn(line) {
+  const m = line.match(STATUS_WORDS);
+  if (!m) return null;
+  return m[1] === 'DONE' && DONE_TAKEN_BACK.some((r) => r.test(line)) ? 'PARTIAL' : m[1];
+}
+
+// A line that opens with `STATUS:`, in any case, after nothing but markup or a `lane: … |` header.
+const STATUS_LINE = /^[\s*_#-]*(?:lane\b[^\n]*[|\u00b7]\s*)?STATUS[\s*_]*[:=][\s*_`]*([a-z<].*)$/i;
+
+/**
+ * A DONE HAS TO SURVIVE THE REPORT'S OWN `STATUS:` LINES. The reader below stops at the first word
+ * it finds, so a finished step above `STATUS: PARTIAL`, a pasted build log ending in DONE, or a DONE
+ * in a heading over `STATUS: FAILED` was read as the lane's answer. Only a DONE is checked, and the
+ * check can only lower it: a line saying partial, blocked or a DONE taken back wins, and when no
+ * `STATUS:` line says DONE but one says something else, that is not a DONE either.
+ *
+ * A `>` quote is not read, and neither is a fenced block with no bullet in it other than the report
+ * block itself: that is a transcript, the case reportFence above was corrected for.
+ */
+function holdDown(lines, found) {
+  if (found.word !== 'DONE') return found;
+  const transcripts = fencedBlocks(lines).filter((b) => b.start !== found.region.start && !hasBullet(lines, b));
+  let said = false;
+  let other = null;
+  for (let i = 0; i < lines.length; i++) {
+    const m = lines[i].match(STATUS_LINE);
+    if (!m || transcripts.some((b) => i >= b.start && i < b.end)) continue;
+    const word = wordOn(m[1].replace(/\b(done|partial|blocked)\b/gi, (w) => w.toUpperCase()));
+    if (word === 'DONE') said = true;
+    else if (word) return { ...found, word, line: i };
+    else other ??= i;
+  }
+  return said || other === null ? found : { ...found, word: 'PARTIAL', line: other };
+}
+
 function findStatus(lines) {
+  const found = firstStatus(lines);
+  return found && holdDown(lines, found);
+}
+
+function firstStatus(lines) {
   const fenced = reportFence(lines);
   if (fenced) {
     for (let i = fenced.start; i < fenced.end; i++) {
-      const m = lines[i].match(STATUS_WORDS);
-      if (m) return { word: m[1], line: i, source: 'fenced report block', region: fenced };
+      const word = wordOn(lines[i]);
+      if (word) return { word, line: i, source: 'fenced report block', region: fenced };
     }
   }
   /** @type {Array<[RegExp, string]>} pattern that declares a status, and the name of that form */
@@ -132,14 +188,14 @@ function findStatus(lines) {
   for (const [pattern, source] of declarers) {
     for (let i = 0; i < lines.length; i++) {
       if (!pattern.test(lines[i])) continue;
-      const m = lines[i].match(STATUS_WORDS);
-      if (!m) continue;
+      const word = wordOn(lines[i]);
+      if (!word) continue;
       // An unfenced report block is the contiguous run of lines from the status
       // declaration. Running "until the next tail heading" swallowed whole documents
       // and reported 133 receipt lines on a file that has about a dozen.
       let end = i + 1;
       while (end < lines.length && lines[end].trim() !== '' && !TAIL_HEADING.test(lines[end])) end++;
-      return { word: m[1], line: i, source, region: { start: i, end } };
+      return { word, line: i, source, region: { start: i, end } };
     }
   }
   return null;
@@ -179,8 +235,22 @@ function evidenceLines(lines) {
   return out;
 }
 
+// AN EMPTY LABEL IS NOT EVIDENCE. The label with nothing after it, or with the template's placeholder
+// still in it, used to pass. What counts is text on the label's own line or, when that is bare, on the
+// next line that is not blank, a heading, or the fence closing the block the label sits in.
+const PLACEHOLDER = /^[\s*_`>.-]*(?:none|n\/?a|todo|tbd|tba|pending|<[^>]*>)?[\s*_`.-]*$/i;
+
 function hasEvidence(lines) {
-  return lines.some((l) => /^\s*[*_#\->\s]*Evidence\b\s*[:\n]/i.test(l) || /^#{1,6}\s*\**Evidence\b/i.test(l));
+  const closers = new Set(fencedBlocks(lines).map((b) => b.end));
+  return lines.some((l, i) => {
+    const m = l.match(/^\s*[*_#\->\s]*Evidence\b[\s*_]*:(.*)$/i) ?? l.match(/^#{1,6}\s*\**Evidence\b()/i);
+    if (!m) return false;
+    if (!PLACEHOLDER.test(m[1])) return true;
+    if (/[a-z<]/i.test(m[1])) return false;
+    let n = i + 1;
+    while (n < lines.length && lines[n].trim() === '') n++;
+    return n < lines.length && !closers.has(n) && !/^\s*#{1,6}\s/.test(lines[n]) && !PLACEHOLDER.test(lines[n].replace(/^\s*(```+|~~~+).*$/, 'a pasted run'));
+  });
 }
 
 // The filename date is authoritative. Falling back to "the first date in the body"
@@ -292,7 +362,7 @@ function checkText(text, file) {
   // as such in the sweep, and never silently marked clean.
   const fencedRegion = status && status.source === 'fenced report block' ? status.region : null;
   const receipts = fencedRegion
-    ? logicalReceipts(lines, Math.max(fencedRegion.start, status.line + 1), fencedRegion.end)
+    ? logicalReceipts(lines, status.line >= fencedRegion.start && status.line < fencedRegion.end ? status.line + 1 : fencedRegion.start, fencedRegion.end)
     : [];
   const fileWideTagged = lines.filter((l) => l.trim() && PROVENANCE_ANYWHERE.test(l)).length;
   // 2026-09-05: the word counts WHEREVER it sits on the receipt. The project rules file writes the rule as
@@ -336,7 +406,7 @@ function checkText(text, file) {
   checks.push({
     name: 'evidence',
     status: hasEvidence(lines) ? 'PASS' : 'FAIL',
-    summary: hasEvidence(lines) ? 'Evidence line present' : 'no Evidence: line and no Evidence heading',
+    summary: hasEvidence(lines) ? 'Evidence line present' : 'no Evidence: line and no Evidence heading with anything in it',
     detail: [],
   });
 
@@ -396,7 +466,9 @@ export function collect(target) {
 // hand-rolled parser that could drift from the one the verdict sweep actually runs.
 export { checkFile, checkText, findStatus, STATUS_WORDS };
 
-const invokedDirectly = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+// Both sides with links resolved: Node resolves them in import.meta.url and not in argv[1].
+const real = (p) => { try { return fs.realpathSync.native(p); } catch { return path.resolve(p); } };
+const invokedDirectly = process.argv[1] && real(process.argv[1]) === real(fileURLToPath(import.meta.url));
 if (invokedDirectly) {
   const args = process.argv.slice(2);
   if (!args.length) {

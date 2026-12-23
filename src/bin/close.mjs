@@ -135,6 +135,26 @@ function laneChanges({ repoDir, rec, tip, base, BASE, baseSha }) {
   const lines = (args) => git(repoDir, args)?.split('\n').filter(Boolean) ?? null;
   const contained = base === tip;
   const changes = [];
+  /**
+   * Work that `main` took back and the lane then merged into itself: at `at` the path is as it was at
+   * OPEN, no commit of the lane's own put it back, and main has changed it since OPEN. Each such path is
+   * read at the lane's newest commit to it. A lane that undid its own change is read there too, which
+   * finds nothing to land; one that dropped a change main never had is left alone.
+   */
+  const takenBack = (paths, at, main) => {
+    if (!rec.base || !paths.length) return [];
+    const [before, after] = [rec.base, at].map((rev) => treeEntries(repoDir, rev, paths));
+    if (!before || !after) return null;
+    const found = [];
+    for (const p of paths.filter((x) => !x.includes('\ufffd') && before.get(x) === after.get(x))) {
+      // --full-history: git otherwise follows only the side of a merge that agrees with the result.
+      const newest = (...range) => git(repoDir, ['--literal-pathspecs', 'log', '-1', '--full-history', '--topo-order', '--no-merges', '--format=%H', ...range, '--', p]);
+      const [own, mains] = [newest(at, `^${main}`), newest(main, `^${rec.base}`)];
+      if (own === null || mains === null) return null;
+      if (own && mains) found.push({ paths: [p], was: rec.base, is: own, touched: [] });
+    }
+    return found;
+  };
   const net = diffPaths(repoDir, base, tip);
   if (net === null) return unread;
   if (!contained) {
@@ -145,6 +165,9 @@ function laneChanges({ repoDir, rec, tip, base, BASE, baseSha }) {
     const since = rec.base ? diffPaths(repoDir, rec.base, tip) : [];
     if (since === null) return unread;
     const left = rest.filter((p) => !net.includes(p));
+    const gone = takenBack(left, tip, baseSha);
+    if (!gone) return unread;
+    changes.push(...gone);
     changes.push({ paths: left, was: rec.base, is: tip, touched: left.filter((p) => since.includes(p)) });
   }
 
@@ -168,7 +191,10 @@ function laneChanges({ repoDir, rec, tip, base, BASE, baseSha }) {
     const extra = diffPaths(repoDir, first, merge);
     if (!landed || !net || !walked || !extra) return null;
     const mine = [...new Set([...net, ...walked])];
+    const gone = takenBack(mine.filter((p) => !landed.includes(p)), at, first);
+    if (!gone) return null;
     return [
+      ...gone,
       { paths: mine.filter((p) => landed.includes(p)), was: fork, is: side, touched: mine },
       { paths: mine.filter((p) => !landed.includes(p)), was: cut, is: at, touched: [] },
       { paths: extra.filter((p) => !landed.includes(p)), was: first, is: merge, touched: [] },

@@ -244,9 +244,14 @@ const SCOPE_ENDS = /^[-*|\s]*[A-Za-z][A-Za-z()/-]*(?: +[A-Za-z()/-]+)*\*{0,2} *(
 // item after it. An item belongs to the declaration when it is indented under the label, or when the
 // label is not itself a list item; it still ends at one of the brief's own fields. A field is its name
 // AND a colon or a table bar: `- model/user.ts` and `- report template `docs/r.md`` are items.
+// ANY BOLD LABEL IS A FIELD ONCE THE LABEL LINE HAS SAID ITS PIECE. After `**Touches:** none`, a
+// `- **Reads:** `src/a.ts`` is the brief's next field, and `- **Off limits:** …` names what the lane
+// must NOT hold. With nothing on the label's line, or a line left open by a comma or a colon, the list
+// is still being given and `- **new:** `src/n.ts`` is one of its items.
 const LIST_ITEM = /^\s*(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s+)?/;
 const FIELD_NAMES = 'folder|session folder|open the session at|model|why|runs beside|rules stamp|interface|priority|filed|standing|not-before|status|report';
 const BRIEF_FIELD = new RegExp(`^\\*{0,2}(${FIELD_NAMES})\\*{0,2}\\s*(\\([^()]*\\))?\\s*[:|]`, 'i');
+const BOLD_FIELD = /^\*\*[^*]+(:\*\*|\*\*\s*:)/;
 // A wrapped line that is nothing but a field's name: `Model`, with its colon lost or cut off.
 const BARE_FIELD = new RegExp(`^(${FIELD_NAMES})$`, 'i');
 const indentOf = (line) => line.length - line.trimStart().length;
@@ -266,6 +271,7 @@ function declarationText(lines, at, first, wasCut) {
   let whole = !wasCut(at);
   const labelIndent = indentOf(lines[at]);
   const labelInList = LIST_ITEM.test(lines[at]);
+  const finished = /[^\s*,]/.test(first) && !/[,:]\s*$/.test(first);
   for (let i = at + 1; i < lines.length; i++) {
     const line = lines[i].replace(/\r$/, '');
     let t = line.trim();
@@ -283,7 +289,8 @@ function declarationText(lines, at, first, wasCut) {
       if (!SCOPE_CONTINUES.test(line) && !onlyPath) {
         const under = indentOf(line) > labelIndent;
         const item = LIST_ITEM.test(line) && (under || !labelInList) && /[^\s*,]/.test(tail);
-        if (item && (under || !BRIEF_FIELD.test(body))) {
+        const field = BRIEF_FIELD.test(body) || (finished && BOLD_FIELD.test(body));
+        if (item && (under || !field)) {
           // A note between two paths, or a bold label that names none: stepped over, not the end.
           if (!bareWords(body).length && !(body.startsWith('**') ? /`[^`\s]+`/ : /`/).test(body)) continue;
         } else if (SCOPE_ENDS.test(line) || BARE_FIELD.test(t) || !/,\s*$/.test(prev)) break;

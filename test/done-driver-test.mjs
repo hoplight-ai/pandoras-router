@@ -1045,6 +1045,257 @@ T('RED-PROOF green: a close whose own build changed tracked files, or files in s
   }
 });
 
+// ---------------------------------------------------------------- which version of each path is owed
+//
+// The same questions asked of the router's own commands: lane docs2 opened, landed, closed and opened
+// again by router.mjs, so every ledger row is one the package wrote.
+
+/** @param {(o: any) => void} fn */
+const routed = (fn) => withLane((w) => {
+  const live = path.join(w.bridge, 'Docs-DOCS2-Second.md');
+  let consumed = 0;
+  for (const [k, v] of [['user.name', 'Test'], ['user.email', 'test@example.test'], ['commit.gpgsign', 'false']]) g(w.repo, ['config', k, v]);
+  write(w.repo, 'app/three.txt', 'three, as main had it\n');
+  commit(w.repo, 'a third file');
+  const run = (...args) => {
+    const r = spawnSync(process.execPath, [path.join(HERE, '..', 'src', 'bin', 'router.mjs'), ...args], { cwd: w.ws, env: { ...process.env, PANDORAS_ROOT: w.ws }, encoding: 'utf8', timeout: 60_000 });
+    return { status: r.status, out: `${r.stdout}${r.stderr}` };
+  };
+  const must = (...args) => { const r = run(...args); assert.equal(r.status, 0, `premise: ${args.join(' ')}: ${r.out}`); return r.out; };
+  const rec = () => parseLanes(fs.readFileSync(w.ledger, 'utf8')).find((l) => l.lane === 'docs2');
+  const o = {
+    ...w, must, rec,
+    /** The lane's own worktree and branch, once it is open. */
+    get tree() { return path.join(w.ws, rec().worktree); },
+    get branch() { return rec().branch; },
+    open(touches = '`app`', ...flags) {
+      fs.writeFileSync(live, `# DOCS2: second\n\n## RUN THIS IN\n\n- **Folder:** \`docs\`\n- **Touches:** ${touches}\n`);
+      return must('open', 'Docs-DOCS2-Second.md', '--chat', 'A', ...flags);
+    },
+    work(rel, text) { write(o.tree, rel, text); return commit(o.tree, `the lane: ${rel}`); },
+    main(rel, text) { write(w.repo, rel, text); return commit(w.repo, 'a neighbour'); },
+    /** Close this pass PARTIAL and open the same brief again, which resumes it. */
+    resume(touches) {
+      w.report('# r\n\nSTATUS: PARTIAL\n\nEvidence: 5 of 5\n', rec().report);
+      assert.match(run('close', 'docs2', '--apply').out, /STATUS +PARTIAL/);
+      assert.match(o.open(touches, '--queued'), /RESUMED/, 'premise: the second open resumes the first');
+    },
+    /** Put the lane's branch into an integration branch, do `there`, and put that branch into main. */
+    through(there, ...how) {
+      g(w.repo, ['checkout', '-q', '-b', 'next']);
+      if (how.length) { o.main('app/one.txt', 'one, as a neighbour left it\n'); }
+      g(w.repo, ['merge', '-q', '--no-ff', '--no-edit', ...how, o.branch]);
+      there();
+      g(w.repo, ['checkout', '-q', 'main']);
+      g(w.repo, ['merge', '-q', '--no-ff', '--no-edit', 'next']);
+    },
+    close() {
+      if (fs.existsSync(live)) fs.renameSync(live, path.join(w.bridge, `consumed-Docs-DOCS2-Second-${++consumed}.md`));
+      w.report(HONEST, rec().report);
+      const { out } = run('close', 'docs2');
+      const gate = (name) => { const m = new RegExp(`^  ${name}\\s+(\\S+)\\s+(.*)$`, 'm').exec(out); assert.ok(m, `no ${name} row: ${out}`); return { value: m[1], note: m[2] }; };
+      return { out, gate, status: /^ {2}STATUS\s+(.+)$/m.exec(out)?.[1] ?? null };
+    },
+  };
+  fn(o);
+});
+/** A host that merges what it is sent into its own main, the way a protected main is written. */
+const host = (o) => {
+  const [bare, clone] = [path.join(o.ws, 'remote.git'), path.join(o.ws, 'host')];
+  g(o.ws, ['init', '-q', '--bare', '-b', 'main', bare]);
+  g(o.repo, ['remote', 'add', 'origin', bare]);
+  g(o.repo, ['push', '-q', '-u', 'origin', 'main']);
+  g(o.ws, ['clone', '-q', bare, clone]);
+  return {
+    pr(from) { g(o.repo, ['push', '-q', 'origin', `${from}:refs/heads/pr`]); g(clone, ['fetch', '-q']); g(clone, ['merge', '-q', '--no-ff', '-m', 'a pull request', 'origin/pr']); g(clone, ['push', '-q', 'origin', 'main']); },
+    revert() { g(clone, ['revert', '-m', '1', '--no-edit', 'HEAD']); g(clone, ['push', '-q', 'origin', 'main']); },
+  };
+};
+
+T('RED-PROOF merged: a landing the host put on main inside a merge of its own is older than the pass after it', () => {
+  for (const undone of [false, true]) routed((o) => {
+    const h = host(o);
+    o.open();
+    o.work('app/one.txt', 'the first pass\n');
+    o.must('land', 'docs2');
+    h.pr('main');
+    g(o.repo, ['pull', '-q']);
+    o.resume();
+    g(o.tree, ['pull', '-q', '--ff-only', 'origin', 'main']);
+    o.work('app/one.txt', 'the second pass\n');
+    h.pr(o.branch);
+    if (undone) h.revert();
+    const r = o.close();
+    mergedIs(r, undone ? 'no' : 'yes', `second pass taken back: ${undone}`);
+    if (undone) notDone(r, 'main holds the first pass, not the second'); else assert.equal(r.status, 'DONE', r.out);
+  });
+});
+
+T('RED-PROOF in-scope: a resumed lane is held to what its passes declared between them', () => {
+  routed((o) => {
+    o.open('`app/one.txt`');
+    o.work('app/one.txt', 'the first pass\n');
+    o.must('land', 'docs2');
+    o.resume('`api/two.txt`');
+    g(o.tree, ['merge', '-q', '--ff-only', 'main']);
+    o.work('api/two.txt', 'the second pass\n');
+    o.must('land', 'docs2');
+    assert.deepEqual(o.rec().scope, ['api/two.txt'], 'the allocator must still read the newest scope alone');
+    const r = o.close();
+    assert.equal(r.gate('in-scope').value, 'yes', r.gate('in-scope').note);
+    assert.equal(r.status, 'DONE', r.out);
+  });
+  routed((o) => {
+    o.open('`app/one.txt`');
+    o.work('app/one.txt', 'the first pass\n');
+    o.must('land', 'docs2');
+    o.resume('none');
+    o.resume('none');
+    const r = o.close();
+    assert.equal(r.gate('in-scope').value, 'yes', r.gate('in-scope').note);
+    assert.equal(r.status, 'DONE', r.out);
+  });
+  routed((o) => {
+    o.open('`app/one.txt`');
+    o.work('app/one.txt', 'the first pass\n');
+    o.work('app/three.txt', 'outside what it declared\n');
+    o.must('land', 'docs2');
+    o.resume('`api/two.txt`');
+    const r = o.close();
+    assert.equal(r.gate('in-scope').value, 'no', r.gate('in-scope').note);
+    assert.match(r.gate('in-scope').note, /: app\/three\.txt\./, 'only the file no pass declared');
+  });
+});
+
+T('RED-PROOF in-scope: a merge of an integration branch recorded by land --record is still the lane\'s own files', () => {
+  routed((o) => {
+    o.open('`app/one.txt`');
+    o.work('app/one.txt', 'the lane\n');
+    o.through(() => o.main('api/two.txt', 'a neighbour\n'));
+    o.must('land', 'docs2', '--record', g(o.repo, ['rev-parse', 'HEAD']));
+    const r = o.close();
+    assert.equal(r.gate('in-scope').value, 'yes', r.gate('in-scope').note);
+    assert.equal(r.status, 'DONE', r.out);
+    o.main('api/two.txt', 'a neighbour, again\n');
+    assert.equal(o.close().status, 'DONE', 'the neighbour\'s file was held against the lane');
+  });
+});
+
+T('RED-PROOF merged: an integration branch that rewrote or dropped the lane\'s edit did not land it', () => {
+  const flows = {
+    rewrote: (o) => o.through(() => o.main('app/one.txt', 'something else\n')),
+    dropped: (o) => o.through(() => {}, '-X', 'ours'),
+  };
+  for (const [name, flow] of Object.entries(flows)) for (const recorded of [false, true]) routed((o) => {
+    o.open();
+    o.work('app/one.txt', 'the lane\n');
+    o.work('app/kept.txt', 'the lane\n');
+    flow(o);
+    if (recorded) o.must('land', 'docs2', '--record', g(o.repo, ['rev-parse', 'HEAD']));
+    const r = o.close();
+    mergedIs(r, 'no', `${name}, recorded ${recorded}`);
+    assert.match(r.gate('merged').note, /app\/one\.txt/);
+    notDone(r, 'main does not hold what the lane wrote');
+  });
+  // What a merge on the way made of the lane's version and a neighbour's is the lane's work, combined.
+  routed((o) => {
+    write(o.repo, 'app/list.txt', 'a\nb\nc\nd\ne\nf\ng\n');
+    commit(o.repo, 'a list');
+    o.open();
+    o.work('app/list.txt', 'a, the lane\nb\nc\nd\ne\nf\ng\n');
+    g(o.repo, ['checkout', '-q', '-b', 'next']);
+    o.main('app/list.txt', 'a\nb\nc\nd\ne\nf\ng, a neighbour\n');
+    g(o.repo, ['merge', '-q', '--no-ff', '--no-edit', o.branch]);
+    g(o.repo, ['checkout', '-q', 'main']);
+    g(o.repo, ['merge', '-q', '--no-ff', '--no-edit', 'next']);
+    assert.equal(o.close().status, 'DONE', 'a clean merge of both edits was read as somebody else\'s');
+  });
+});
+
+T('RED-PROOF merged: a squashed first change that main took back after the lane landed is missing from main', () => {
+  // Bringing main in by merge keeps the first commit on the branch; a rebase or a reset leaves it in the reflog alone.
+  for (const [resumed, ...how] of [[false, 'merge', '-q', '--no-edit'], [true, 'merge', '-q', '--no-edit'], [false, 'rebase', '-q'], [false, 'reset', '-q', '--hard']]) routed((o) => {
+    o.open();
+    o.work('app/one.txt', 'the first change\n');
+    g(o.repo, ['merge', '-q', '--squash', o.branch]);
+    const squash = commit(o.repo, 'the lane, squashed');
+    if (resumed) o.resume();
+    g(o.tree, [...how, 'main']);
+    o.work('app/three.txt', 'the second change\n');
+    o.must('land', 'docs2');
+    assert.equal(o.close().status, 'DONE', 'both are on main');
+    g(o.repo, ['revert', '--no-edit', squash]);
+    const r = o.close();
+    mergedIs(r, 'no', `resumed ${resumed}, ${how[0]}`);
+    assert.match(r.gate('merged').note, /app\/one\.txt/);
+    notDone(r, 'the first change is gone from main');
+  });
+});
+
+T('RED-PROOF merged: a branch cut again after its first landing was taken back still owes that landing', () => {
+  const again = (o) => {
+    const { tree, branch } = o;
+    g(tree, ['checkout', '-q', '--detach', 'main']);
+    g(tree, ['branch', '-q', '-D', branch]);
+    g(tree, ['checkout', '-q', '-b', branch, 'main']);
+    o.work('app/three.txt', 'the second pass\n');
+    o.must('land', 'docs2');
+  };
+  routed((o) => {
+    o.open();
+    o.work('app/one.txt', 'the first pass\n');
+    o.must('land', 'docs2');
+    o.resume();
+    again(o);
+    assert.equal(o.close().status, 'DONE', 'both landings are recorded and both are on main');
+  });
+  routed((o) => {
+    o.open();
+    o.work('app/one.txt', 'the first pass\n');
+    o.must('land', 'docs2');
+    o.must('revert', 'docs2');
+    o.resume();
+    again(o);
+    const r = o.close();
+    mergedIs(r, 'no', 'both landings recorded');
+    assert.match(r.gate('merged').note, /app\/one\.txt/);
+    notDone(r, 'the first pass was reverted');
+  });
+  routed((o) => {
+    o.open();
+    o.work('app/one.txt', 'the first pass\n');
+    g(o.repo, ['merge', '-q', '--no-ff', '--no-edit', o.branch]);
+    g(o.repo, ['revert', '-m', '1', '--no-edit', 'HEAD']);
+    o.resume();
+    again(o);
+    const r = o.close();
+    mergedIs(r, 'skip', 'the first landing was never recorded');
+    notDone(r, 'nothing left says what the first pass landed');
+  });
+});
+
+T('RED-PROOF merged: main putting a file back after a squash it had edited is named as unmeasured, never passed', () => {
+  routed((o) => {
+    write(o.repo, 'app/list.txt', 'a\nb\nc\nd\ne\nf\ng\n');
+    commit(o.repo, 'a list');
+    o.open();
+    o.work('app/list.txt', 'a, the lane\nb\nc\nd\ne\nf\ng\n');
+    o.main('app/list.txt', 'a\nb\nc\nd\ne\nf\ng, a neighbour\n');
+    g(o.repo, ['merge', '-q', '--squash', o.branch]);
+    commit(o.repo, 'the lane, squashed over the neighbour\'s edit');
+    g(o.tree, ['merge', '-q', '--no-edit', 'main']);
+    o.work('app/three.txt', 'the second change\n');
+    o.must('land', 'docs2');
+    assert.equal(o.close().status, 'DONE', 'both are on main');
+    g(o.repo, ['revert', '--no-edit', 'HEAD^1']);
+    notDone(o.close(), 'the squash was reverted');
+    g(o.tree, ['merge', '-q', '--no-edit', 'main']);
+    const r = o.close();
+    assert.match(r.gate('merged').note, /app\/list\.txt/);
+    notDone(r, 'the squash was reverted, and the lane brought that in');
+  });
+});
+
 // ---------------------------------------------------------------- the rest
 T('RED-PROOF merged: a lane that reached main through another branch is held to its own files', () => {
   // The lane goes into an integration branch beside a neighbour, and that branch goes into main.

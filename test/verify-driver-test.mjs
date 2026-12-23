@@ -199,6 +199,32 @@ T('sha form: a resumed lane is live when its newest landing is, not when its fir
   });
 });
 
+T('RED-PROOF sha form: a first landing that reached main inside the host\'s own merge does not stand for the second', async () => {
+  await withWorkspace({ verify: 'sha:/api/status:release' }, async ({ ws, stale, tip, onTop }) => {
+    const web = path.join(ws, 'web');
+    g(web, ['reset', '-q', '--hard', stale]);
+    g(web, ['merge', '-q', '--no-ff', '-m', 'a pull request', onTop]);
+    const first = g(web, ['rev-parse', 'HEAD']);
+    fs.appendFileSync(path.join(ws, '_handoffs', '_lanes', 'LANES.md'), [
+      `LAND | ${LANE} | web | ${BRANCH} | ${tip} | ${onTop} | - | - | 2026-09-14T01:00:00.000Z`,
+      `CLOSE | ${LANE} | PARTIAL | yes | - | no | yes | n/a | 2026-09-14T02:00:00.000Z | live=no`,
+      `OPEN | ${LANE} | web | ${BRANCH} | - | - | - | . | web-session | 2026-09-14T03:00:00.000Z | ${first}`,
+      `NOTE | ${LANE} | RESUME: reopened on the existing checkout web`, ''].join('\n'));
+    g(web, ['checkout', '-q', BRANCH]);
+    fs.writeFileSync(path.join(web, 'second.txt'), 'the second pass\n');
+    g(web, ['add', '-A']);
+    g(web, ['commit', '-q', '-m', 'the second pass']);
+    g(web, ['checkout', '-q', 'main']);
+    g(web, ['merge', '-q', '--no-ff', '-m', 'a second pull request', BRANCH]);
+    state.routes['/api/status'] = { body: JSON.stringify({ release: first }) };
+    let live = liveOf(await close(ws));
+    assert.equal(live.value, 'no', `the second pass is not deployed: ${live.note}`);
+    state.routes['/api/status'] = { body: JSON.stringify({ release: g(web, ['rev-parse', 'HEAD']) }) };
+    live = liveOf(await close(ws));
+    assert.equal(live.value, 'yes', live.note);
+  });
+});
+
 T('RED-PROOF sha form, no fallback: an endpoint that 404s does not pass and the string probe never runs', async () => {
   await withWorkspace({ verify: 'sha:/api/status:release' }, async ({ ws }) => {
     const live = liveOf(await close(ws));

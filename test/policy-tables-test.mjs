@@ -96,6 +96,16 @@ for (const [how, policy] of Object.entries(DROPPED)) {
   });
 }
 
+T('RED-PROOF two exclusive paths written in one cell are refused, not read as one path that matches nothing', () => {
+  for (const cell of ['`db/functions` `src/gen`', 'db/functions, src/gen', '`db/functions`, `src/gen`']) {
+    withWorkspace(policyText(EXCLUSIVE, `| \`api\` | ${cell} |`), (root) => {
+      twoBriefs(root);
+      assert.doesNotMatch(router(root, 'alloc').stdout, /CARDS-NOW\t2\b/, `${cell} was read as one path, so two lanes fired into one exclusive directory`);
+      assert.ok(checkWorkspace(root).problems.some((p) => /one path per row/.test(p.message)), `check said nothing about ${cell}`);
+    });
+  }
+});
+
 T('RED-PROOF a misspelled table marker is named by check: the table under it is read by nothing', () => {
   withWorkspace(policyText('<!-- table: exclusive -->', '<!-- table: exclusives -->'), (root) => {
     const hit = checkWorkspace(root).problems.find((p) => /exclusives/.test(p.message));

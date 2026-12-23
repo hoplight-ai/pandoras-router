@@ -62,7 +62,8 @@ export function sideFileAttributable(file, ctx = {}) {
 
   // (a) the file's own body names this lane, by codename or by the brief's title.
   if (body) {
-    if (laneId && body.includes(norm(laneId))) return true;
+    // A whole token, so lane `web1` is not named by a file about `web10`.
+    if (laneId && new RegExp(`(?<![a-z0-9])${norm(laneId).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![a-z0-9])`).test(body)) return true;
     if (briefTitle && body.includes(norm(briefTitle))) return true;
   }
 

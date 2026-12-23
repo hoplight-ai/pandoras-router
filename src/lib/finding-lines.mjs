@@ -3,7 +3,8 @@
 // it. The norm nobody enforces, restated as a gate: every problem you raise needs a solution.
 //
 // FORMAT: `FINDING: <what> | fix: <the fix> | size: small|medium|large | owner: <seat or OWNER>`
-// (a leading `- ` or `* ` bullet marker is accepted, matching the report template's own bullets).
+// (a leading bullet or list number is accepted, matching the report template's own bullets, and so
+// is a bold marker).
 // A line missing `fix`, a valid `size`, or `owner` fails gate `findings`, quoted verbatim, so the
 // close cannot pass a claim it never gave a size or an owner to. A done-file with zero FINDING
 // lines passes — nothing found is fine, and this gate only ever polices completeness, not quantity.
@@ -54,7 +55,10 @@ export function isOwnerToken(value) {
 // no size and no owner, so the gate refused a close over a sentence nobody meant as a finding. The
 // documented format, in this module's own header, is upper-case `FINDING:`. A marker a writer has
 // to type deliberately is the point: it is what separates a raised problem from a paragraph.
-const FINDING_RE = /^\s*(?:[-*]\s*)?FINDING:\s*(.*)$/;
+//
+// Markup around the marker does not make it prose: a bold `**FINDING:**`, or one in a numbered list,
+// was typed just as deliberately, and until it was read here it passed the gate with no fix at all.
+const FINDING_RE = /^\s*(?:(?:[-*+]|\d+[.)])\s*)?[*_`]*FINDING[*_`]*:[*_`]*\s*(.*)$/;
 const SIZES = ['small', 'medium', 'large'];
 
 /**

@@ -112,8 +112,11 @@ export function append(root, fields) {
  */
 export const SCOPE_NONE = '-';
 const encodePath = (p) => (p === SCOPE_NONE ? '%2D' : String(p).replace(/[%|\s]/g, (c) => encodeURIComponent(c)));
-// A row written before the encoding can carry a bare `%`; what does not decode is left as it stands.
-const decodePath = (p) => { try { return decodeURIComponent(p); } catch { return p; } };
+// Exactly what encodePath writes and nothing else: `%`, `|`, every character `\s` matches, and a lone `-`.
+// A row written before the encoding can carry a bare `%` or a file really called `a%2Fb.ts`, and decoding
+// that one would record a different file from the one the lane is writing.
+const ENCODED = /%(?:25|7C|20|0[9A-D]|C2%A0|E1%9A%80|E2%80%(?:8[0-9A]|A[89F])|E2%81%9F|E3%80%80|EF%BB%BF)/g;
+const decodePath = (p) => (p === '%2D' ? SCOPE_NONE : p.replace(ENCODED, decodeURIComponent));
 export const encodeScope = (scope) => ((scope ?? ['.']).length ? (scope ?? ['.']).map(encodePath).join(' ') : SCOPE_NONE);
 export const decodeScope = (field) => {
   const parts = String(field ?? '').split(/\s+/).filter(Boolean);

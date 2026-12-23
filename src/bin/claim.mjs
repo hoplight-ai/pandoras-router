@@ -40,6 +40,7 @@ import {
   releaseClaim,
   cellText,
   typed,
+  shellActive,
   CLAIM_ACTIVE_HOURS,
 } from '../lib/claims.mjs';
 import { readArgs } from '../lib/open.mjs';
@@ -104,6 +105,15 @@ function take(argv) {
     die(['claim take REFUSED', `  ${args.problem}. Nothing was written.`, '  usage: claim take <repo> --as "<chat title>" --why "<one line>"']);
   }
 
+  // The id comes back inside a command that is printed to be pasted, and quotes do not stop these.
+  if (shellActive(idArg)) {
+    die([
+      'claim take REFUSED',
+      '  --id may not contain $ ` " \\ ! a %NAME% or a control character: a shell acts on them even inside quotes, and',
+      '  the release command this prints has to be safe to paste. Nothing was written.',
+    ]);
+  }
+
   const policy = loadPolicy(ROOT);
   const rp = repoPolicy(policy, repo);
   if (!rp) {
@@ -147,6 +157,8 @@ function take(argv) {
       lines.push('  SOMEBODY MAY BE WRITING RIGHT NOW. This tool does not tell you to delete their line,');
       lines.push('  and you should not: a claim is the only thing standing between two sessions and one');
       lines.push('  file. Work a different repo, or ask the holder in session.');
+      lines.push('  If one of them is a lane whose session has died, `pandoras-router board` lists it as ORPHANED with the');
+      lines.push('  command that closes it, and closing it releases its claim.');
       lines.push(`  A claim older than ${CLAIM_ACTIVE_HOURS}h reads as STALE on the board and stops blocking on its own.`);
       return { refused: lines };
     }

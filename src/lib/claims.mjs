@@ -89,8 +89,18 @@ export const CLAIM_ADJUDICATION =
  */
 export const cellText = (v) => String(v ?? '').replace(/\s*[\r\n]+\s*/g, ' ').replace(/\|/g, '/').trim();
 
-/** A lane or claim id as it has to be typed in a printed command: quoted when a shell would split it. */
-export const typed = (id) => (/^[\w./:@-]+$/.test(id) ? id : `"${id}"`);
+/**
+ * Does this carry something a shell still acts on inside double quotes? `$` and a backtick run a command
+ * there, `!` recalls one, `%NAME%` expands in cmd, and `"` or a trailing `\` ends the quoting early.
+ */
+export const shellActive = (id) => /[$`"\\!\x00-\x1f\x7f]|%[^%]+%/.test(id);
+
+/**
+ * A lane id, claim id or path as it has to be typed in a printed command: quoted when a shell would
+ * split it. One that quotes do not make safe is not printed in the command at all, because the command
+ * is there to be pasted: new ones are refused, and an old one is named beside the command.
+ */
+export const typed = (id) => (/^[\w./:@-]+$/.test(id) ? id : shellActive(id) ? 'QUOTE-THE-NAME-ABOVE-FOR-YOUR-SHELL' : `"${id}"`);
 
 export function claimsFile(root) {
   return path.join(root, '_handoffs', '_lanes', 'CLAIMS.md');

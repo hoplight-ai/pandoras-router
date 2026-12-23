@@ -264,6 +264,7 @@ T('RED-PROOF a lane id from a filename a shell would act on: open refuses it, an
   });
   for (const id of ['a`id`', 'a$(id)', 'a"b', 'a\\', 'a!!', 'a%PATH%', 'a\nid']) assert.match(typed(id), /^[\w-]+$/, `${JSON.stringify(id)} is printed as ${typed(id)}`);
   assert.equal(typed('ops 1'), '"ops 1"');
+  assert.equal(typed('50% off'), '"50% off"', 'one percent sign expands to nothing');
 });
 
 T('RED-PROOF a direct claim refused over a dead lane says where dead lanes are listed, and the board does list it', () => {

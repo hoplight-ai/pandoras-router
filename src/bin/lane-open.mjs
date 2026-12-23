@@ -41,7 +41,7 @@ import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { gather, decide } from './lane-alloc.mjs';
 import { git, isRepo, repoDirFor } from '../lib/gitread.mjs';
-import { appendClaim, releaseClaim, activeWriters, cellText, typed } from '../lib/claims.mjs';
+import { appendClaim, releaseClaim, activeWriters, cellText, typed, shellActive } from '../lib/claims.mjs';
 import { recordOpen, recordNote, readLanes, encodeScope } from '../lib/lanes.mjs';
 import { laneOpenPlan, openRefusal, openCasVerdict, resumeVerdict, readArgs, IN_PLACE } from '../lib/open.mjs';
 import { laneKey } from '../lib/lanes.mjs';
@@ -277,6 +277,9 @@ export function copyEnvFile({ repoDir, checkoutDir, inPlace, envKeys = null }) {
   }
 }
 
+/** A directory as it is reached from where this was run, which need not be the workspace root. */
+const fromHere = (dir) => (path.relative(process.cwd(), dir) || '.').split(path.sep).join('/');
+
 function die(msg) {
   console.error(`lane-open REFUSED\n  ${msg}`);
   process.exit(1);
@@ -305,6 +308,10 @@ function main() {
       ? `"${brief}" was not carded: ${near.why} — ${near.detail}`
       : `no card for "${brief}". Run: pandoras-router alloc --limit 99`);
   }
+  // The lane id is the brief's filename, and it goes into the close command printed below.
+  if (shellActive(card.lane)) {
+    die(`"${brief}" gives the lane id "${card.lane}", which has a character in it (one of $ \` " \\ ! a %NAME% or a control character) that a shell acts on even inside quotes.\n  The commands printed for a lane have to be safe to paste. Rename the brief without it. Nothing was written.`);
+  }
   if (card.firesAfter && !allowQueued) {
     // Two different sentences, because "someone else is writing here" and "you never released your
     // own claim" want opposite responses. See openRefusal.
@@ -319,7 +326,7 @@ function main() {
         worktreeDirty: live.worktreeDirty,
         newestTouchMin: live.newestTouchMin,
       });
-      die(`card "${card.lane}" is QUEUED on ${card.repo}.\n  ${r.message}`);
+      die(`card "${card.lane}" is QUEUED on ${card.repo}, behind ${card.firesAfter}.\n  ${r.message}`);
     }
     die(`card "${card.lane}" is QUEUED behind ${card.firesAfter}.\n  Opening it anyway puts two writers in ${card.repo}. If that is deliberate, re-run with --queued and the override goes in the ledger.`);
   }
@@ -334,6 +341,7 @@ function main() {
   const inPlace = plan_.mode === IN_PLACE;
 
   const checkoutDir = inPlace ? repoDir : path.join(ROOT, card.checkout);
+  const checkoutAt = fromHere(checkoutDir);
 
   const baseRef = inPlace ? null
     : git(repoDir, ['rev-parse', '--verify', '--quiet', 'refs/remotes/origin/main']) ? 'origin/main' : 'main';
@@ -371,7 +379,7 @@ function main() {
       : resumeVerdict({ checkoutExists: fs.existsSync(checkoutDir), lane: priorLane });
 
     if (!inPlace && fs.existsSync(checkoutDir) && !resume.resume) {
-      return { refusal: `checkout directory ${card.checkout} already exists, and it is not resumable.\n  ${resume.why}\n  Nothing was created and nothing was removed.` };
+      return { refusal: `checkout directory ${checkoutAt} already exists, and it is not resumable.\n  ${resume.why}\n  Nothing was created and nothing was removed.` };
     }
     if (!inPlace && !resume.resume) {
       const branchExists = git(repoDir, ['rev-parse', '--verify', '--quiet', `refs/heads/${card.branch}`]);
@@ -395,10 +403,10 @@ function main() {
     if (p.refusal) die(p.refusal);
     const plan = [
       p.resume.resume
-        ? `(no worktree created — RESUME on the existing ${p.ledgerWorktree}, branch ${p.ledgerBranch})`
+        ? `(no worktree created — RESUME on the existing ${fromHere(path.join(ROOT, p.ledgerWorktree))}, branch ${p.ledgerBranch})`
         : inPlace
           ? `(no worktree — ${plan_.why})`
-          : `git -C ${card.repo} worktree add -b ${card.branch} ../${card.checkout} ${baseRef}`,
+          : `git -C ${typed(fromHere(repoDir))} worktree add -b ${card.branch} ${typed(`../${card.checkout}`)} ${baseRef}`,
       `CLAIMS.md  += ${card.repo} | ${chat} | ${stamp} | ${session}`,
       `LANES.md   += OPEN | ${card.lane} | ${card.repo} | ${p.ledgerBranch} | ${p.ledgerWorktree} | ${p.port ?? '-'} | ${card.report} | ${encodeScope(card.scope)} | ${session} | ${stamp} | ${baseSha ?? '-'}`,
     ];
@@ -462,8 +470,8 @@ function main() {
         const left = fs.existsSync(checkoutDir);
         const released = releaseClaim(ROOT, session);
         recordNote(ROOT, card.lane, `WORKTREE-FAILED: git worktree add failed after the claim and OPEN row were written; ${released.length} claim line(s) released. Record the CLOSE with: pandoras-router close ${typed(card.lane)} --apply`);
-        return { refusal: `git worktree add failed for ${card.checkout}, after the claim and the OPEN row were written.\n  The claim was released (commented, in CLAIMS.md) and a WORKTREE-FAILED note is in LANES.md.\n  ${left
-          ? `git left a checkout at ${card.checkout} before it failed (a post-checkout hook does this). Nothing here removed it.`
+        return { refusal: `git worktree add failed for ${checkoutAt}, after the claim and the OPEN row were written.\n  The claim was released (commented, in CLAIMS.md) and a WORKTREE-FAILED note is in LANES.md.\n  ${left
+          ? `git left a checkout at ${checkoutAt} before it failed (a post-checkout hook does this). Nothing here removed it.`
           : 'The OPEN row stands with no checkout, which the board reads as an orphan with its slot freed.'}\n  Record the CLOSE with: pandoras-router close ${typed(card.lane)} --apply` };
       }
     }
@@ -493,10 +501,10 @@ function main() {
 
   console.log(`lane-open OK — ${card.lane}${resume.resume ? '  (RESUMED)' : ''}`);
   console.log(resume.resume
-    ? `  RESUME     ${ledgerWorktree}   (existing branch ${ledgerBranch}) — ${resume.why}`
+    ? `  RESUME     ${fromHere(path.join(ROOT, ledgerWorktree))}   (existing branch ${ledgerBranch}) — ${resume.why}`
     : inPlace
       ? `  IN PLACE   ${card.repo} — ${plan_.why}`
-      : `  checkout   ${card.checkout}   (branch ${card.branch} off ${baseRef} @ ${baseSha})`);
+      : `  checkout   ${checkoutAt}   (branch ${card.branch} off ${baseRef} @ ${baseSha})`);
   console.log(`  port       ${port ?? '(no dev server for this repo)'}`);
   // DEPENDENCIES. `git worktree add` copies tracked files and nothing else, so a fresh checkout has
   // no node_modules. That is not a mild inconvenience: the test run reports near-total failure,
@@ -512,7 +520,7 @@ function main() {
   const haveModules = !inPlace && fs.existsSync(path.join(checkoutDir, 'node_modules'));
   const deps = installPlan({ inPlace, hasPackageJson: pkgHere, hasModules: haveModules, install });
   if (deps.run) {
-    console.log(`  install    npm ci in ${card.checkout} ...`);
+    console.log(`  install    npm ci in ${checkoutAt} ...`);
     try {
       const npmCi = installCommand();
       if (!npmCi.command) throw new Error(`npm could not be found; looked at ${npmCi.tried.join(', ')}`);
@@ -548,7 +556,7 @@ function main() {
     console.log('');
   }
   console.log(inPlace
-    ? `  Work in ${card.repo} itself — there is no checkout and no branch, so nothing here is\n  recoverable by commit. Read a file before you overwrite it. Close it with:`
+    ? `  Work in ${fromHere(repoDir)} itself — there is no checkout and no branch, so nothing here is\n  recoverable by commit. Read a file before you overwrite it. Close it with:`
     : '  A LANE WORKER opens its session INSIDE that checkout and runs bare commands there.\n  A DISPATCHER does not. Stay in the repo\'s own working copy and reach this checkout by path,\n  because closing the lane later removes this directory and would take the session with it.\n  Close it with:');
   // `--apply` is what records it. This printed `--status DONE`, which close has never read: the gates
   // decide the grade, and without --apply they only measure.
@@ -560,7 +568,7 @@ function main() {
     console.log('  THIS CHECKOUT HAS NO node_modules, so its first gate run will report crashed rows that');
     console.log('  look exactly like a broken main, and the close\'s build gate will record skip. Run this');
     console.log('  BEFORE you believe any red, and before any build, gate or hermetic run:');
-    console.log(`      npm --prefix ${typed(card.checkout)} ci`);
+    console.log(`      npm --prefix ${typed(checkoutAt)} ci`);
     console.log('  Or re-open with --install next time and this script does it.');
   }
 }

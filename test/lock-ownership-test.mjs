@@ -15,10 +15,11 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import * as lock from '../src/lib/lock.mjs';
 import { appendClaim, readClaims } from '../src/lib/claims.mjs';
+import { readLanes } from '../src/lib/lanes.mjs';
 
 const REPO = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 const url = (...p) => JSON.stringify(pathToFileURL(path.join(REPO, ...p)).href);
@@ -134,6 +135,62 @@ T('RED-PROOF unwritable state directory: the refusal names the real error and do
     assert.ok(err, 'refused');
     assert.match(err.message, /EACCES/, `the refusal must name the cause; it said: ${err.message.split('\n')[0]}`);
     assert.doesNotMatch(err.message, /ALIVE/, 'nobody holds this lock, so nobody is alive to wait for');
+  });
+});
+
+T('RED-PROOF unreadable is not lost: one sharing violation at any read of the lock during `open` still opens the lane whole', async () => {
+  // Windows answers EBUSY/EPERM/EACCES for a moment when a waiter or a scanner has the lock file open.
+  // The fault goes on the Nth read of the lock file, for every N the command gets to.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pandoras-fault-'));
+  try {
+    const preload = path.join(dir, 'fault.mjs');
+    fs.writeFileSync(preload, `
+      import fs from 'node:fs';
+      const real = fs.readFileSync;
+      let reads = 0;
+      fs.readFileSync = (file, ...rest) => {
+        if (String(file).endsWith('.lock') && ++reads === Number(process.env.FAULT_AT)) {
+          fs.writeFileSync(process.env.FAULT_FIRED, '');
+          throw Object.assign(new Error('EBUSY: simulated sharing violation'), { code: 'EBUSY' });
+        }
+        return real(file, ...rest);
+      };
+    `);
+    const broken = [];
+    let at = 1;
+    for (; at <= 50; at++) {
+      const fired = path.join(dir, `fired-${at}`);
+      await withWorkspace((ws) => {
+        for (const f of ['POLICY.md', 'PREFIXES.md']) fs.copyFileSync(path.join(REPO, 'examples', f), path.join(ws, '_handoffs', '_lanes', f));
+        fs.mkdirSync(path.join(ws, 'web'));
+        fs.writeFileSync(path.join(ws, '_handoffs', 'Web-ALPHA1-One.md'), '# One\n\n## RUN THIS IN\n\n- **Folder:** `web`\n- **Touches:** `src/a.ts`\n');
+        const r = spawnSync(process.execPath, ['--import', pathToFileURL(preload).href, path.join(REPO, 'src', 'bin', 'lane-open.mjs'), 'Web-ALPHA1-One.md', '--chat', 'A'], {
+          cwd: ws, encoding: 'utf8', env: { ...process.env, PANDORAS_ROOT: ws, FAULT_AT: String(at), FAULT_FIRED: fired },
+        });
+        const claims = readClaims(ws).rows.length;
+        const open = readLanes(ws).length;
+        const left = fs.existsSync(lock.lockPath(ws));
+        if (r.status !== 0 || claims !== 1 || open !== 1 || left) broken.push(`read ${at}: exit ${r.status}, claims=${claims}, open=${open}${left ? ', lock left behind' : ''}`);
+      });
+      if (!fs.existsSync(fired)) break;
+    }
+    assert.ok(at > 3 && at < 50, `premise: the fault reached several reads and then ran past the last one (stopped at ${at})`);
+    assert.deepEqual(broken, [], `a lock this process still holds was treated as lost: ${broken.join('; ')}`);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+T('RED-PROOF unreadable for good: the write is refused by its own cause, not as a lock that was broken', async () => {
+  await withWorkspace((ws) => {
+    const release = lock.acquireLock(ws);
+    const err = patched('readFileSync', (real) => (file, ...rest) => {
+      if (String(file).endsWith('.lock')) throw Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' });
+      return real.call(fs, file, ...rest);
+    }, () => refusalOf(() => appendClaim(ws, { repo: 'web', chat: 'A', stamp: new Date().toISOString(), session: 'a' })));
+    release();
+    assert.equal(err?.code, 'LOCK_HELD');
+    assert.match(err.message, /EACCES/, `the refusal must name the cause; it said: ${err.message.split('\n')[0]}`);
+    assert.doesNotMatch(err.message, /has since lost it|now free/, 'nothing says this lock was lost');
+    assert.deepEqual(readClaims(ws).rows, [], 'and nothing was written');
   });
 });
 

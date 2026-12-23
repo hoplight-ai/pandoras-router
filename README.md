@@ -95,9 +95,10 @@ adjudication threshold or one lane holds two claims on one repo), **open lanes**
 with no CLOSE beside it, oldest first, because age is the signal), **recent closes** (everything
 that finished in the last 48 hours, marked when the same lane closed twice, a sign its brief was
 never renamed and fired again), and **orphaned lanes** (an open lane whose worktree or branch is
-gone, whose report already landed, whose record outlived the active window with no CLOSE, or that
-holds no claim while still reading OPEN). An empty section prints one sentence saying so: a quiet
-board, not a proven-clean one. `board` reads CLAIMS.md, LANES.md, the bridge and, for each open
+gone, whose record outlived the active window with no CLOSE, or that holds no claim while still
+reading OPEN). A filed report doesn't make a lane an orphan: with its branch not yet on main, `alloc`
+lists it as REPORTED-UNLANDED beside the `land` command it's waiting for. An empty section prints one
+sentence saying so: a quiet board, not a proven-clean one. `board` reads CLAIMS.md, LANES.md, the bridge and, for each open
 lane, the filesystem and git; it writes nothing, the same as `alloc`.
 
 `land` puts a lane on main as one merge commit and writes a LAND record carrying the branch tip and

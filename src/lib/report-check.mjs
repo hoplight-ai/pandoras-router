@@ -122,17 +122,23 @@ function reportFence(lines) {
 //
 // On a STATUS: line the answer is the first status word, and it is a DONE only when nothing stands in
 // front of it: `NOT`, `3/5` and `FAILED (build` all take it back, and no list of such words is ever
-// complete. What follows is prose about the lane and is not judged, a question mark and a choice
-// nobody made excepted, so `DONE. The two items NOT DONE last pass now pass` is a DONE.
+// complete. What follows is prose about the lane and is not judged, except a question mark, a choice
+// nobody made and a qualifier on the word itself, so `DONE. The two items NOT DONE last pass now pass`
+// is a DONE.
 const ALL_OF_IT = /^\W*(?:100\s*%|(\d+)\s*(?:\/|of)\s*\1)\W*$/i;
 const UNMADE_CHOICE = /^\s*(?:\?|(?:[|/,]|or\b)\s*(?:NOT\s+DONE|PARTIAL|BLOCKED)\b\s*(?:$|[|/,.>)]|or\b))/;
+// The one phrase after the word that is judged as part of it: a qualifier in the same clause, straight
+// after DONE or its comma, dash or bracket. `partial` and `mostly` have to end the clause there, because
+// `DONE - partial refunds now work` is about the work and `DONE (partial)` is about the lane.
+const QUALIFIED = /^\s*(?:-ish\b|[-\u2013\u2014,(]*\s*(?:(?:except|but|apart\s+from|aside\s+from)\b|(?:partial(?:ly)?|partly|mostly|almost|nearly)\s*(?:$|[),.;:]|[-\u2013\u2014]\s)))/i;
 function wordAfterStatus(value) {
   const text = value.replace(/[*_`"'\u2018\u2019\u201c\u201d\\[\]]/g, ' ');
   const m = STATUS_WORDS.exec(text);
   if (!m || m[1] !== 'DONE') return m ? m[1] : null;
   const before = text.slice(0, m.index);
   const heldBack = /[\p{L}\p{N}]/u.test(before) && !ALL_OF_IT.test(before);
-  return heldBack || UNMADE_CHOICE.test(text.slice(m.index + 4)) ? 'PARTIAL' : 'DONE';
+  const after = text.slice(m.index + 4);
+  return heldBack || UNMADE_CHOICE.test(after) || QUALIFIED.test(after) ? 'PARTIAL' : 'DONE';
 }
 
 // Anywhere else (a heading, a bold word, a header line) words in front of DONE are its subject, so

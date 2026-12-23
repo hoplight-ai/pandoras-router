@@ -71,10 +71,19 @@ function withLane(fn) {
       row: { lane: LANE, repo: 'docs', branch: BRANCH, worktree: 'docs-lane', port: '-', report: REPORT, scope: '.', session: 'fixture-session', opened: OPENED, base },
       /** Merge the lane branch into main as one merge commit, the way `land` does. */
       land() { g(repo, ['merge', '-q', '--no-ff', '-m', `land ${LANE}`, BRANCH]); return g(repo, ['rev-parse', 'HEAD']); },
+      /** The same landing with the LAND record the router writes for it. */
+      landRecorded() {
+        const tip = g(repo, ['rev-parse', BRANCH]);
+        w.landRow = `LAND | ${LANE} | docs | ${BRANCH} | ${tip} | ${w.land()} | - | - | 2026-09-14T01:00:00.000Z\n`;
+      },
+      /** A neighbour's commit straight onto main. */
+      neighbour(rel = 'api/two.txt', text = 'two, as a neighbour left it\n') { write(repo, rel, text); return commit(repo, 'a neighbour'); },
+      /** Lose the branch's reflog, the way expiry or a fresh clone does. */
+      loseReflog() { fs.rmSync(path.join(repo, '.git', 'logs', 'refs', 'heads', BRANCH)); },
       report(text = HONEST, name = REPORT) { fs.writeFileSync(path.join(bridge, name), text); },
       close(args = [LANE], env = {}, script = CLOSE) {
         if (!fs.readFileSync(w.ledger, 'utf8').includes(`OPEN | ${LANE} |`)) {
-          fs.appendFileSync(w.ledger, `OPEN | ${Object.values(w.row).join(' | ')}\n`);
+          fs.appendFileSync(w.ledger, `OPEN | ${Object.values(w.row).join(' | ')}\n${w.landRow ?? ''}`);
         }
         const r = spawnSync(process.execPath, [script, ...args], { cwd: ws, env: { ...process.env, PANDORAS_ROOT: ws, ...env }, encoding: 'utf8', timeout: 60_000 });
         const gate = (name) => {
@@ -533,6 +542,272 @@ T('RED-PROOF command line: a policy that refuses to load is refused in one sente
     assert.match(r.stderr, /policy: .* does not exist/);
     assert.doesNotMatch(r.stderr, /^\s+at /m, 'the refusal is buried in a stack trace');
   });
+});
+
+// ---------------------------------------------------------------- whose commits are on main
+//
+// Once a branch is contained in main, its history and main's are one graph. These are the ways of
+// reading that graph that take a neighbour's commit for the lane's, or miss the lane's own.
+
+const laneWork = (w, rel = 'app/one.txt') => { write(w.tree, rel, `${rel}, as the lane left it\n`); return commit(w.tree, `the lane: ${rel}`); };
+/** Work done on a sub-branch in the lane's worktree and merged into the lane branch. */
+const subBranch = (w, rel) => {
+  g(w.tree, ['checkout', '-q', '-b', 'sub']);
+  laneWork(w, rel);
+  g(w.tree, ['checkout', '-q', BRANCH]);
+  g(w.tree, ['merge', '-q', '--no-ff', '-m', 'merge sub', 'sub']);
+};
+const mergedIs = (r, value, why) => assert.equal(r.gate('merged').value, value, `${why}: ${r.gate('merged').note}`);
+
+T('RED-PROOF merged: a lane with no commit that brought main in, by merge or by rebase, did not write the neighbour\'s commit', () => {
+  for (const how of ['merge', 'rebase']) {
+    withLane((w) => {
+      w.neighbour();
+      g(w.tree, [how, '-q', 'main']);
+      w.report();
+      const r = w.close();
+      mergedIs(r, 'skip', how);
+      notDone(r, 'the only commit is a neighbour\'s');
+    });
+  }
+});
+
+T('RED-PROOF merged: a landing with no LAND record, reverted, is still missed after the branch is brought forward onto main', () => {
+  withLane((w) => {
+    honest(w);
+    g(w.repo, ['revert', '--no-edit', '-m', '1', 'HEAD']);
+    w.neighbour();
+    g(w.tree, ['merge', '-q', '--ff-only', 'main']);
+    const r = w.close();
+    mergedIs(r, 'no', 'reverted');
+    assert.match(r.gate('merged').note, /app\/one\.txt/);
+    notDone(r, 'the revert was read as the lane\'s own version');
+  });
+});
+
+T('RED-PROOF merged: a file that came in through a sub-branch counts, and is missed when main loses it', () => {
+  withLane((w) => {
+    laneWork(w, 'app/own.txt');
+    subBranch(w, 'app/one.txt');
+    w.land();
+    w.neighbour('app/one.txt', 'one, as main had it\n');
+    w.report();
+    const r = w.close();
+    mergedIs(r, 'no', 'one of two files is gone from main');
+    assert.match(r.gate('merged').note, /app\/one\.txt/);
+    notDone(r, 'half the lane is not on main');
+  });
+});
+
+T('RED-PROOF merged: work reverted after a first landing is not covered by a second pass that landed', () => {
+  withLane((w) => {
+    laneWork(w, 'app/one.txt');
+    w.land();
+    g(w.repo, ['revert', '--no-edit', '-m', '1', 'HEAD']);
+    laneWork(w, 'app/b.txt');
+    w.neighbour('app/b.txt', 'app/b.txt, as the lane left it\n'); // the second pass, squashed
+    w.report();
+    const r = w.close();
+    mergedIs(r, 'no', 'the first pass is reverted');
+    assert.match(r.gate('merged').note, /app\/one\.txt/);
+    notDone(r, 'the first pass is not on main');
+  });
+});
+
+T('RED-PROOF merged: with the reflog gone and no LAND record, whose commits a contained branch holds is unmeasured', () => {
+  withLane((w) => {
+    honest(w);
+    w.neighbour();
+    g(w.tree, ['merge', '-q', '--ff-only', 'main']);
+    w.loseReflog();
+    const r = w.close();
+    mergedIs(r, 'skip', 'no reflog');
+    notDone(r, 'nothing says which commits are the lane\'s');
+  });
+});
+
+T('RED-PROOF merged: a landing that dropped the lane\'s side of the change did not land it', () => {
+  withLane((w) => {
+    laneWork(w, 'app/one.txt');
+    laneWork(w, 'app/kept.txt');
+    g(w.repo, ['merge', '-q', '--no-ff', '--no-commit', BRANCH]);
+    g(w.repo, ['checkout', '-q', 'HEAD', '--', 'app/one.txt']);
+    g(w.repo, ['commit', '-q', '-m', 'land, without one file']);
+    w.neighbour();
+    g(w.tree, ['merge', '-q', '--ff-only', 'main']);
+    w.report();
+    const r = w.close();
+    mergedIs(r, 'no', 'the landing kept main\'s side');
+    assert.match(r.gate('merged').note, /app\/one\.txt/);
+  });
+});
+
+T('RED-PROOF merged: work that is on main reads as merged however it got there', () => {
+  withLane((w) => { subBranch(w, 'app/one.txt'); w.land(); w.report(); mergedIs(w.close(), 'yes', 'all of it through a sub-branch'); });
+  withLane((w) => {
+    w.row.scope = 'app';
+    honest(w);
+    w.neighbour();
+    g(w.tree, ['merge', '-q', '--ff-only', 'main']);
+    w.neighbour('api/two.txt', 'two, edited again\n');
+    const r = w.close();
+    mergedIs(r, 'yes', 'no LAND record, brought forward over a neighbour whose file then moved');
+    assert.equal(r.gate('in-scope').value, 'yes', r.gate('in-scope').note);
+    assert.equal(r.status, 'DONE', r.stdout);
+  });
+  withLane((w) => {
+    laneWork(w);
+    w.landRecorded();
+    w.row.base = '-';
+    w.report();
+    mergedIs(w.close(), 'yes', 'no base recorded, and a LAND record that names the merge');
+  });
+  withLane((w) => {
+    w.row.scope = 'app';
+    w.neighbour();
+    laneWork(w);
+    g(w.tree, ['rebase', '-q', 'main']);
+    w.land();
+    w.neighbour('api/two.txt', 'two, edited again\n');
+    w.report();
+    const r = w.close();
+    mergedIs(r, 'yes', 'rebased over a neighbour whose file then moved');
+    assert.equal(r.gate('in-scope').value, 'yes', r.gate('in-scope').note);
+  });
+});
+
+T('merged: a lane landed by fast-forward, committed or rebased onto main, reads as merged, and as gone once reverted', () => {
+  for (const rebased of [false, true]) {
+    withLane((w) => {
+      if (rebased) w.neighbour();
+      laneWork(w);
+      if (rebased) g(w.tree, ['rebase', '-q', 'main']);
+      g(w.repo, ['merge', '-q', '--ff-only', BRANCH]);
+      w.report();
+      mergedIs(w.close(), 'yes', `fast-forward, rebased ${rebased}`);
+      g(w.repo, ['revert', '--no-edit', 'HEAD']);
+      mergedIs(w.close(), 'no', `reverted, rebased ${rebased}`);
+    });
+  }
+});
+
+T('RED-PROOF in-scope: a breach that came in through a sub-branch is a breach once landed', () => {
+  withLane((w) => {
+    w.row.scope = 'app';
+    laneWork(w);
+    subBranch(w, 'api/three.txt');
+    w.land();
+    w.report();
+    const r = w.close();
+    assert.equal(r.gate('in-scope').value, 'no', r.gate('in-scope').note);
+    assert.match(r.gate('in-scope').note, /api\/three\.txt/);
+    notDone(r, 'a file outside the scope was landed');
+  });
+});
+
+T('RED-PROOF merged: commits in the lane\'s worktree that are on neither the branch nor main are not passed over', () => {
+  for (const args of [['--detach'], ['-b', 'more']]) {
+    withLane((w) => {
+      honest(w);
+      g(w.tree, ['checkout', '-q', ...args]);
+      laneWork(w, 'app/more.txt');
+      const r = w.close();
+      mergedIs(r, 'skip', args.join(' '));
+      notDone(r, 'a finished commit is on no branch the close compared');
+    });
+  }
+});
+
+T('RED-PROOF merged: an unrelated ref that cannot be fetched does not hide a main that can', () => {
+  withLane((w) => {
+    const remote = path.join(w.ws, 'remote.git');
+    g(w.ws, ['init', '-q', '--bare', '-b', 'main', remote]);
+    g(w.repo, ['remote', 'add', 'origin', remote]);
+    honest(w);
+    g(w.repo, ['push', '-q', 'origin', 'main', 'main:refs/heads/foo']);
+    g(w.repo, ['fetch', '-q', 'origin']);
+    g(remote, ['branch', '-D', 'foo']);
+    g(remote, ['branch', 'foo/bar', 'main']);
+    const r = w.close();
+    mergedIs(r, 'yes', 'origin/foo stands in the way of origin/foo/bar');
+    assert.equal(r.status, 'DONE', r.stdout);
+  });
+});
+
+// ---------------------------------------------------------------- the build, and what it leaves
+T('RED-PROOF green: a worktree moved elsewhere does not make a repo with no build unbuildable', () => {
+  withLane((w) => {
+    laneWork(w);
+    g(w.repo, ['merge', '-q', '--squash', BRANCH]);
+    commit(w.repo, 'the lane, squashed');
+    g(w.tree, ['checkout', '-q', '--detach', 'main']);
+    w.report();
+    const r = w.close();
+    assert.equal(r.gate('green').value, 'n/a', r.gate('green').note);
+    assert.equal(r.status, 'DONE', r.stdout);
+  });
+});
+
+T('RED-PROOF green: a close whose own build changed tracked files, or files in scope, says so and how to undo it', () => {
+  for (const [rel, tracked] of [['app/dist.js', true], ['app/new.js', false]]) {
+    withLane((w) => {
+      w.row.scope = 'app package.json';
+      write(w.tree, 'package.json', '{ "scripts": { "build": "node build.js" } }\n');
+      if (tracked) write(w.tree, rel, 'the committed bundle\n');
+      laneWork(w);
+      fs.mkdirSync(path.join(w.tree, 'node_modules'));
+      w.land();
+      w.report();
+      const npm = path.join(w.ws, 'fake-npm.cjs');
+      fs.writeFileSync(npm, `require('node:fs').writeFileSync(${JSON.stringify(rel)}, 'a new bundle');\n`);
+      const first = w.close([LANE], { npm_execpath: npm });
+      assert.equal(first.gate('merged').value, 'yes', first.gate('merged').note);
+      const said = first.stdout.split('\n').filter((l) => /build left/.test(l)).join('\n');
+      assert.match(said, new RegExp(rel.replace('.', '\\.')), 'the close did not say what its own build left behind');
+      assert.match(first.stdout, tracked ? /git -C .* checkout -- / : /delete or ignore/, 'no way back is named');
+      const second = w.close([LANE], { npm_execpath: npm });
+      assert.equal(second.gate('merged').value, 'no', second.gate('merged').note);
+      assert.match(second.gate('merged').note, /if a build wrote them/, 'the refusal does not say a build may have written them');
+    });
+  }
+});
+
+// ---------------------------------------------------------------- the rest
+T('RED-PROOF carry-forward: a lane this close just read as merged is not listed as waiting to land', () => {
+  withLane((w) => {
+    honest(w);
+    const r = w.close();
+    mergedIs(r, 'yes', 'premise');
+    assert.doesNotMatch(r.stdout, /not yet merged into main/);
+  });
+  withLane((w) => {
+    laneWork(w);
+    w.report();
+    assert.match(w.close().stdout, /not yet merged into main/, 'a lane that has not landed is still listed');
+  });
+});
+
+T('RED-PROOF live: a package.json that starts with a byte-order mark still declares its scripts', () => {
+  withLane((w) => {
+    write(w.tree, 'package.json', '\ufeff{ "scripts": { "smoke": "node smoke.js" } }\n');
+    commit(w.tree, 'the lane');
+    w.land();
+    w.report();
+    const policy = path.join(path.dirname(w.ledger), 'POLICY.md');
+    const src = fs.readFileSync(policy, 'utf8');
+    const row = src.split('\n').find((l) => l.startsWith('| `docs` |'));
+    fs.writeFileSync(policy, src.replace(row, row.replace('`none`', '`script:smoke`')));
+    const npm = path.join(w.ws, 'fake-npm.cjs');
+    fs.writeFileSync(npm, 'process.exit(0);\n');
+    const r = w.close([LANE], { npm_execpath: npm });
+    assert.equal(r.gate('live').value, 'yes', r.gate('live').note);
+  });
+});
+
+T('RED-PROOF report: a report saved with Windows line endings is read like any other', () => {
+  const crlf = (t) => t.replace(/\n/g, '\r\n');
+  withLane((w) => { honest(w); w.report(crlf(HONEST)); const r = w.close(); assert.equal(r.refused, false, r.stdout); assert.equal(r.status, 'DONE', r.stdout); });
+  withLane((w) => { honest(w); w.report(crlf(`${HONEST}\nLater:\n\nSTATUS: BLOCKED\n`)); const r = w.close(); assert.match(r.status, /^BLOCKED/, 'the later STATUS: BLOCKED was not read'); });
 });
 
 // ---------------------------------------------------------------- run

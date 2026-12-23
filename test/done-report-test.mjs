@@ -89,7 +89,75 @@ T('RED-PROOF evidence: an empty Evidence line, or one still holding its placehol
   holds(doc('```', 'STATUS: DONE', '- one receipt (counted)', 'Evidence:', '```'), 'a label that is the last line of its block');
 });
 
+T('RED-PROOF line endings: a report saved on Windows reads the same as one saved anywhere else', () => {
+  const crlf = (t) => t.replace(/\n/g, '\r\n');
+  clean(crlf(doc('STATUS: DONE', EVIDENCE)), 'an honest report');
+  clean(crlf(doc('STATUS: DONE', 'Evidence:', '- npm test, 5 of 5 pass')), 'evidence on the next line');
+  holds(crlf(doc('STATUS: DONE', EVIDENCE, '', 'STATUS: BLOCKED')), 'a second STATUS line');
+  assert.equal(word(crlf(doc('STATUS: DONE', EVIDENCE, '', 'STATUS: BLOCKED'))), 'BLOCKED', 'the word gradeGates is handed');
+  assert.equal(word(crlf('# Fixture lane DONE\n\nSTATUS: FAILED\n')), 'PARTIAL', 'STATUS: FAILED under a DONE heading');
+  assert.equal(findingsGateVerdict(parseFindingLines('FINDING: the cache never expires\r\n')).value, 'no', 'an incomplete finding');
+});
+
+T('RED-PROOF status: a DONE followed by a sentence about what was not done before is a DONE', () => {
+  for (const s of ['DONE. The two items NOT DONE last pass now pass', 'DONE - what was not done before is now done', 'DONE | BLOCKED: none', 'DONE (DONE 5 / PARTIAL 0 / BLOCKED 0)', "DONE. It wasn't DONE before", 'DONE, 80% done last pass', '\u2705 DONE', '`DONE`', '12/12 DONE', '100% DONE']) {
+    clean(doc(`STATUS: ${s}`, EVIDENCE), `STATUS: ${s}`);
+  }
+});
+
+T('RED-PROOF status: any other word in front of DONE takes it back, whatever stands between them', () => {
+  for (const s of ['NOT `DONE`', 'NOT "DONE"', 'NOT (DONE)', 'NOT 100% DONE', 'not really DONE', '3/5 DONE', '3 of 5 DONE', 'far from DONE', 'to be DONE', 'FAILED (build DONE)', 'IN PROGRESS, step 1 DONE', 'WIP - part 1 DONE', 'NOT_DONE']) {
+    holds(doc(`STATUS: ${s}`, EVIDENCE), `STATUS: ${s}`);
+  }
+});
+
+T('RED-PROOF status: an unmade choice is seen through its quoting and its commas', () => {
+  for (const s of ['`DONE` | `PARTIAL` | `BLOCKED`', 'DONE, PARTIAL or BLOCKED', 'DONE, PARTIAL, BLOCKED', 'DONE \\| PARTIAL', '[DONE|BLOCKED]', 'DONE or NOT DONE']) {
+    holds(doc(`STATUS: ${s}`, EVIDENCE), `STATUS: ${s}`);
+  }
+});
+
+T('RED-PROOF status: a mark or a number in front of a STATUS: line does not hide it', () => {
+  holds(['# Fixture lane DONE', '', 'STATUS: \u274c FAILED', '', EVIDENCE, ''].join('\n'), 'STATUS: (cross) FAILED');
+  holds(doc('STATUS: DONE', EVIDENCE, '', '\u274c STATUS: PARTIAL'), '(cross) STATUS: PARTIAL');
+  holds(doc('STATUS: DONE', EVIDENCE, '', '1. STATUS: PARTIAL'), 'a numbered STATUS: PARTIAL');
+});
+
+T('RED-PROOF evidence: a link, a subheading or a comment between the label and the run does not hide it', () => {
+  for (const lines of [
+    ['Evidence: <https://ci.example.test/run/5>'],
+    ['Evidence:', '- <https://ci.example.test/run/5>'],
+    ['## Evidence', '', '### Tests', '', 'npm test, 5 of 5 pass'],
+    ['## Evidence', '<!-- runs -->', 'npm test, 5 of 5 pass'],
+    ['Evidence:', '', 'Tests:', '- 5 of 5 pass'],
+    ['Evidence:', '```', 'npm test', '```'],
+  ]) clean(doc('STATUS: DONE', '', ...lines), lines.join(' / '));
+});
+
+T('RED-PROOF evidence: a dash, a bracketed none, an empty fence, a comment or the next label is no evidence', () => {
+  for (const lines of [
+    ['Evidence: \u2014'], ['Evidence: \u2026'], ['Evidence: ???'], ['Evidence: (none)'], ['Evidence: none yet'],
+    ['Evidence:', '```', '```'], ['Evidence:', '```', '```', '', '## Next', '', 'nothing'],
+    ['Evidence:', 'Next: nothing'], ['Evidence:', '', '**Defects:**', 'none'], ['Evidence:', 'FINDING: x | fix: y | size: small | owner: web'],
+    ['## Evidence', '<!-- paste the', 'output here -->'], ['Evidence:', 'Evidence:'],
+  ]) {
+    const v = closeReportRefusal({ file: FILE, text: doc('STATUS: DONE', '', ...lines) });
+    assert.equal(v.condition, 'done-without-evidence', `taken as evidence: ${lines.join(' / ')}`);
+  }
+});
+
 // ---------------------------------------------------------------- the findings gate
+T('RED-PROOF findings: a sentence about `FINDING:` lines is not one, and a bold finding with every field is whole', () => {
+  for (const s of ['`FINDING:` lines: none', '- `FINDING:` lines carry a fix, a size and an owner; I raised none.']) {
+    assert.equal(findingsGateVerdict(parseFindingLines(s)).value, 'yes', s);
+  }
+  for (const s of ['**FINDING:** the cache never expires | **fix:** set a limit | **size:** small | **owner:** web', '**FINDING: the cache never expires | fix: set a limit | size: small | owner: web**']) {
+    const p = parseFindingLines(s);
+    assert.equal(findingsGateVerdict(p).value, 'yes', s);
+    assert.deepEqual([p.complete[0].what, p.complete[0].fix, p.complete[0].owner], ['the cache never expires', 'set a limit', 'web']);
+  }
+});
+
 T('RED-PROOF findings: a bold or numbered FINDING: line is held to the same three fields', () => {
   for (const s of ['**FINDING:** the cache never expires', '- **FINDING**: the cache never expires', '1. FINDING: the cache never expires', '+ FINDING: the cache never expires']) {
     assert.equal(findingsGateVerdict(parseFindingLines(s)).value, 'no', `passed with no fix, size or owner: ${s}`);

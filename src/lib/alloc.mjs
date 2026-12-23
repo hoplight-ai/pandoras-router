@@ -37,9 +37,16 @@ import { laneIdFor, slugFor, branchFor, worktreeFor, sessionIdFor, reportFor, to
  * @param {string|null} [o.seat]  this dispatch's bare seat name, matched to POLICY.md's dispatch column
  * @param {string} o.date         YYYY-MM-DD
  * @param {string[]} [o.workspaceRoots]  the workspace's absolute paths, so a brief may quote one
+ * @param {(repo:string, p:string)=>string|null} [o.linkTarget]  the repo path `p` really is when a
+ *                                symbolic link sits on the way to it, else null. The caller's, because
+ *                                it reads the disk.
  */
-export function allocate({ briefs, policy, claims, repoState = new Map(), existingReports = new Set(), openLanes = [], closedLanes = openLanes, orphanedLanes = new Set(), limit = 8, as = null, seat = null, date, workspaceRoots = [] }) {
-  // session id -> declared scope, for claims we can actually reason about.
+export function allocate({ briefs, policy, claims, repoState = new Map(), existingReports = new Set(), openLanes = [], closedLanes = openLanes, orphanedLanes = new Set(), limit = 8, as = null, seat = null, date, workspaceRoots = [], linkTarget = () => null }) {
+  // repo + session id -> declared scope, for claims we can actually reason about. BOTH halves: a
+  // session id is derived from the lane id, and two repos can each have a lane `fix1`. Looked up by
+  // session alone, web's claim read as holding the files api's lane had declared, and a neighbour was
+  // carded onto the files web's lane was really writing.
+  const keyOf = (repo, session) => `${repo}\n${session}`;
   //
   // AN ORPHANED LANE IS EXCLUDED HERE, which is how "does not hold its scope" is implemented. The
   // caller decides orphanhood (it needs the filesystem and git, which this module deliberately
@@ -52,12 +59,19 @@ export function allocate({ briefs, policy, claims, repoState = new Map(), existi
       // `l.declaredNone` is the ledger's `-`, decoded: a lane that declared it writes nothing. Its
       // scope is genuinely empty and must stay empty. A merely BLANK scope field is unknown and still
       // widens to the whole repo, which is right for the 64 rows written before scopes existed.
-      .map((l) => [l.session, l.declaredNone ? [] : (l.scope?.length ? l.scope : [WHOLE_REPO])]),
+      .map((l) => [keyOf(l.repo, l.session), l.declaredNone ? [] : (l.scope?.length ? l.scope : [WHOLE_REPO])]),
   );
   // Claim sessions belonging to orphaned lanes, so a dead lane's claim stops holding a slot too.
   const orphanSessions = new Set(
-    openLanes.filter((l) => orphanedLanes.has(l.lane) && l.session).map((l) => l.session),
+    openLanes.filter((l) => orphanedLanes.has(l.lane) && l.session).map((l) => keyOf(l.repo, l.session)),
   );
+  // A claim whose lane is ORPHANED is a dead hand: the lane wrote its report and stopped, or its
+  // worktree and branch are gone. It is flagged on the card and it no longer holds a writer slot.
+  const heldIn = (repo) => activeWriters(claims, repo).filter((c) => !orphanSessions.has(keyOf(repo, c.session)));
+  // A claim line has no scope field, so the scope comes from that session's OPEN record in LANES.md;
+  // a claim with no OPEN record is treated as holding the whole repo, which serializes.
+  const heldScope = (claim) => scopeOfSession.get(keyOf(claim.repo, claim.session)) ?? [WHOLE_REPO];
+  const exclusiveOf = (repo) => normalizeScope(policy.repos.get(repo)?.exclusive ?? [], repo, { workspaceRoots });
   const cards = [];
   const skipped = [];
   // Briefs the limit cut off. They are COUNTED, never silently dropped: a burst of new briefs in
@@ -121,7 +135,11 @@ export function allocate({ briefs, policy, claims, repoState = new Map(), existi
     // the whole repo because that is the safe reading of a declaration this repo cannot use.
     const declaredNone = scopeDeclared && brief.scope.length === 0;
     const scope = scopeDeclared ? normalizeScope(brief.scope, repo, { workspaceRoots }) : [WHOLE_REPO];
-    const declaredScope = declaredNone ? [] : (scope.length ? scope : [WHOLE_REPO]);
+    const spelled = declaredNone ? [] : (scope.length ? scope : [WHOLE_REPO]);
+    // A path through a symbolic link is held under both names: `app/shared/x.ts` with `app/shared`
+    // linked to `lib` IS `lib/x.ts`, and a lane declaring that one would write the same file.
+    const real = spelled.map((p) => linkTarget(repo, p)).filter((p) => p !== null);
+    const declaredScope = real.includes(WHOLE_REPO) ? [WHOLE_REPO] : [...new Set([...spelled, ...real])];
 
     // EXCLUSIVE PATHS (2026-08-22, AMENDED 2026-08-24). A scope touching one of the repo's
     // exclusive paths (global machinery: migrations, deploy-all edge functions, package.json) is
@@ -133,13 +151,11 @@ export function allocate({ briefs, policy, claims, repoState = new Map(), existi
     //
     // The card still prints the declared scope; the widening is named on the card so the "fires
     // after" line explains itself.
-    const exclusiveSet = normalizeScope(rp.exclusive ?? [], repo, { workspaceRoots });
+    const exclusiveSet = exclusiveOf(repo);
     const guarded = applyExclusive(declaredScope, exclusiveSet);
     const effScope = guarded.scope;
 
-    // A claim whose lane is ORPHANED is a dead hand: the lane wrote its report and stopped, or its
-    // worktree and branch are gone. It is flagged on the card and it no longer holds a writer slot.
-    const held = activeWriters(claims, repo).filter((c) => !orphanSessions.has(c.session));
+    const held = heldIn(repo);
     const mine = emittedByRepo.get(repo) ?? [];
     let firesAfter = null;
     // The blocking claim as DATA, not just prose. lane-open needs the holder's identity to tell
@@ -180,7 +196,7 @@ export function allocate({ briefs, policy, claims, repoState = new Map(), existi
     //    A lane that declared `Touches: none` is NOT a writer and does not consume a slot — it is the
     //    whole point of the declaration. Without this, LEAP-L7b would still hold five repos at
     //    writers:1 while writing nothing, which is the defect the declaration exists to fix.
-    const heldWriters = held.filter((c) => (scopeOfSession.get(c.session) ?? [WHOLE_REPO]).length > 0);
+    const heldWriters = held.filter((c) => heldScope(c).length > 0);
     const concurrentMine = mine.filter((c) => !c.firesAfter && (c.guardScope ?? [WHOLE_REPO]).length > 0).length;
     if (!firesAfter && !declaredNone && heldWriters.length + concurrentMine >= rp.writers) {
       const blocker = mine[mine.length - 1];
@@ -190,18 +206,16 @@ export function allocate({ briefs, policy, claims, repoState = new Map(), existi
       if (heldWriters.length) blockedBy = { chat: heldWriters[0].chat, session: heldWriters[0].session ?? null, ageH: heldWriters[0].ageH ?? 0 };
     }
 
-    // 2. A slot is free, but a held claim may still overlap this scope. A claim line has no scope
-    //    field, so the scope comes from that session's OPEN record in LANES.md; a claim with no
-    //    OPEN record is treated as holding the whole repo, which serializes. Undeclared never means
-    //    "probably fine". A held lane whose scope touches an exclusive path is widened the same way
-    //    this lane's is — exclusivity binds in both directions.
+    // 2. A slot is free, but a held claim may still overlap this scope (see heldScope). Undeclared
+    //    never means "probably fine". A held lane whose scope touches an exclusive path is widened the
+    //    same way this lane's is — exclusivity binds in both directions.
     if (!firesAfter) {
       for (const h of held) {
-        const hs = applyExclusive(scopeOfSession.get(h.session) ?? [WHOLE_REPO], exclusiveSet).scope;
+        const hs = applyExclusive(heldScope(h), exclusiveSet).scope;
         const x = scopesIntersect(effScope, hs);
         if (x.intersects) {
           blockedBy = { chat: h.chat, session: h.session ?? null, ageH: h.ageH ?? 0 };
-          firesAfter = scopeOfSession.has(h.session)
+          firesAfter = scopeOfSession.has(keyOf(repo, h.session))
             ? `active claim "${h.chat}" — scopes overlap at ${x.pairs.slice(0, 3).map(([p, q]) => (p === q ? p : `${p} ~ ${q}`)).join(', ')}`
             : `active claim "${h.chat}" [${h.session || 'no session field'}] — it has no OPEN record in LANES.md, so its file scope is unknown and reads as the whole repo`;
           break;
@@ -234,6 +248,43 @@ export function allocate({ briefs, policy, claims, repoState = new Map(), existi
           firesAfter = `lane ${other.lane} — ${why}${undeclaredCause(scopeDeclared, lane, other)}`;
           break;
         }
+      }
+    }
+
+    // 4. The workspace root CONTAINS the repos, so a root lane naming `web/src/a.ts` and a web lane
+    //    naming `src/a.ts` write one file from two rows of the policy table. Compared from the root,
+    //    in both directions. A root lane that names no repo path (its own files, or an undeclared
+    //    scope, which is the root's own files) holds nothing inside a repo.
+    if (!firesAfter) {
+      const others = repo === ROOT_KEY ? [...policy.repos.keys()].filter((r) => r !== ROOT_KEY) : [ROOT_KEY];
+      for (const other of others) {
+        const writers = [
+          ...heldIn(other).map((h) => ({ name: `active claim "${h.chat}"`, claim: h, scope: applyExclusive(heldScope(h), exclusiveOf(other)).scope })),
+          ...(emittedByRepo.get(other) ?? []).filter((c) => !c.firesAfter).map((c) => ({ name: `lane ${c.lane}`, claim: null, scope: c.guardScope })),
+        ];
+        for (const w of writers) {
+          const x = scopesIntersect(seenFromRoot(repo, effScope), seenFromRoot(other, w.scope));
+          if (!x.intersects || firesAfter) continue;
+          if (w.claim) blockedBy = { chat: w.claim.chat, session: w.claim.session ?? null, ageH: w.claim.ageH ?? 0 };
+          firesAfter = `${w.name} on ${other} — seen from the workspace root, scopes overlap at ${x.pairs.slice(0, 3).map(([p, q]) => (p === q ? p : `${p} ~ ${q}`)).join(', ')}`;
+        }
+      }
+    }
+
+    // 5. ONE LANE ID IS ONE LANE, in every repo. The id names the branch, the worktree, the session a
+    //    close releases claims by, and the ledger record, so a second lane under it replaces the first
+    //    one's OPEN row and either close releases both claims. It also catches the lane's own brief: a
+    //    `Touches: none` lane overlaps nobody, itself included, and was offered again while it ran.
+    if (!firesAfter) {
+      const session = sessionIdFor(lane);
+      const own = [...policy.repos.keys()].flatMap(heldIn).find((c) => c.session === session);
+      const twin = cards.find((c) => c.lane === lane && !c.firesAfter);
+      const why = 'one lane id is one branch, one worktree and one ledger record. If this is different work, rename its brief so the name carries an id of its own';
+      if (own) {
+        blockedBy = { chat: own.chat, session: own.session, ageH: own.ageH ?? 0 };
+        firesAfter = `active claim "${own.chat}" [${own.session}] — lane ${lane} is already open on ${own.repo}, and ${why}`;
+      } else if (twin) {
+        firesAfter = `lane ${lane} (${twin.brief}, on ${twin.repo}) — both filenames give the lane id "${lane}", and ${why}`;
       }
     }
 
@@ -289,6 +340,10 @@ export function allocate({ briefs, policy, claims, repoState = new Map(), existi
 
   return { cards, skipped, truncated };
 }
+
+/** A repo's scope as paths from the workspace root, where a root lane and a repo lane can be compared. */
+const seenFromRoot = (repo, scope) =>
+  repo === ROOT_KEY ? scope.filter((p) => p !== WHOLE_REPO) : scope.map((p) => (p === WHOLE_REPO ? repo : `${repo}/${p}`));
 
 /**
  * Name the undeclared scope AT THE POINT OF BLOCKAGE, when it is the reason.

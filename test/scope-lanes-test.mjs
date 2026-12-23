@@ -184,6 +184,7 @@ T('RED-PROOF alloc: a dangling link on the bridge does not take the whole board 
 T('RED-PROOF alloc: a policy that refuses to load is answered with its message, not a stack trace', () => withWorkspace((root) => {
   const file = path.join(root, '_handoffs', '_lanes', 'POLICY.md');
   const good = fs.readFileSync(file, 'utf8');
+  /** @type {Array<[string|null, RegExp]>} */
   const cases = [[good.replace('| web | 1 | 9 |', '| web | 1 | none |'), /repo "web" has writers "none"/], ['no table here', /no <!-- table: repos -->/], [null, /POLICY\.md does not exist/]];
   for (const [text, says] of cases) {
     if (text === null) fs.rmSync(file); else fs.writeFileSync(file, text);

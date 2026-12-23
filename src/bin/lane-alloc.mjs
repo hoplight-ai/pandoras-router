@@ -69,9 +69,30 @@ function laneBranchLanded(root, lane) {
   return git(dir, ['merge-base', '--is-ancestor', lane.branch, 'main']) !== null;
 }
 
+/**
+ * The repo path `p` really is, when a symbolic link sits on the way to it; null when none does, when
+ * the link leads out of the repo (git tracks nothing there), or when nothing can be read. Read from
+ * the repo's own working copy, which is where a lane's worktree gets its links from.
+ */
+function linkTargetIn(root, repo, p, depth = 0) {
+  const dir = repoDirFor(root, repo);
+  const segs = p.split('/');
+  for (let i = 1; i <= segs.length; i++) {
+    const at = path.join(dir, ...segs.slice(0, i));
+    try {
+      if (!fs.lstatSync(at).isSymbolicLink()) continue;
+      const rel = path.relative(fs.realpathSync(dir), path.join(fs.realpathSync(at), ...segs.slice(i))).split(path.sep).join('/');
+      if (rel === '..' || rel.startsWith('../') || path.isAbsolute(rel)) return null;
+      // The rest of the path may cross another link. The depth bound is for links that chase each other.
+      return rel === '' ? '.' : (depth < 40 && linkTargetIn(root, repo, rel, depth + 1)) || rel;
+    } catch { return null; }
+  }
+  return null;
+}
+
 function arg(args, name, dflt) {
   const i = args.indexOf(name);
-  return i >= 0 && args[i + 1] ? args[i + 1] : dflt;
+  return i >= 0 ? args[i + 1] : dflt;
 }
 
 export function gather({ root = ROOT, as = null, seat = null, limit = 8, date = todayLocal(), lockRead = true } = {}) {
@@ -200,6 +221,7 @@ export function decide(r, { lockRead = true } = {}) {
     // Both spellings: a workspace reached through a symlink (macOS's own temp directory is one) can be
     // quoted in a brief either way.
     workspaceRoots: [...new Set([root, fs.realpathSync(root)])],
+    linkTarget: (repo, p) => linkTargetIn(root, repo, p),
   });
   return { ...r, claims, openLanes, orphans, reportedUnlanded, cards, skipped, truncated };
 }
@@ -391,8 +413,9 @@ function deployLine(d) {
 
 function verifyLine(c) {
   const v = c.verify;
-  if (v.kind === 'sha') return `GET ${c.url}${v.path} and require JSON field "${v.field}" === the sha you pushed. This is the only proof that cannot pass on stale bytes.`;
-  if (v.kind === 'string') return `supply a proof string with --proof; lane-close REFUSES it unless it is new in this branch's own diff. ${c.url ?? '(no url in policy)'}`;
+  if (v.kind === 'sha') return `GET ${c.url}${v.path} and require JSON field "${v.field}" === the sha you pushed. It cannot pass on stale bytes.`;
+  if (v.kind === 'header') return `GET ${c.url}${v.path} and require response header "${v.header}" to name the sha you pushed. It cannot pass on stale bytes.`;
+  if (v.kind === 'string') return 'the url in this repo\'s liveness row must answer 200 and carry its expect string; --proof "<string>" replaces that string. Best-effort: a string that was already there proves nothing, so pick one this branch adds.';
   if (v.kind === 'script') return `npm run ${v.name}`;
   return 'no deployed surface — the live gate is N/A, and lane-close records it as such rather than as a pass.';
 }
@@ -405,6 +428,14 @@ function main() {
     console.error(`usage: pandoras-router alloc [--limit N] [--as NAME] [--seat SEAT] [--strict] [--json]  (unknown: ${bad.join(', ')})`);
     process.exit(2);
   }
+  // A flag with nothing after it, or another flag after it, has no value. `--seat --json` used to run as
+  // the seat "--json", which owns nothing, so every brief on the board read as somebody else's.
+  const refuse = (why) => { console.error(`lane-alloc REFUSED\n  ${why}`); process.exit(2); };
+  for (const flag of ['--limit', '--as', '--seat']) {
+    const v = arg(args, flag, null);
+    if (v === undefined || v === '' || v?.startsWith('--')) refuse(`${flag} needs a value after it.`);
+  }
+  if (!/^0*[1-9]\d*$/.test(arg(args, '--limit', '8'))) refuse(`--limit must be a positive whole number of cards, got "${arg(args, '--limit', '8')}".`);
   const r = gather({ as: arg(args, '--as', null), seat: arg(args, '--seat', null), limit: Number(arg(args, '--limit', 8)) });
   if (args.includes('--json')) console.log(JSON.stringify({ cards: r.cards, skipped: r.skipped.map((s) => ({ ...s, brief: s.brief.file })), refused: r.refused }, null, 2));
   else console.log(render(r));
@@ -412,12 +443,17 @@ function main() {
   process.exit(args.includes('--strict') && fail ? 1 : 0);
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+// Both sides with links resolved: Node resolves them in import.meta.url and not in argv[1], so started
+// through a linked directory this compared unequal, and alloc printed nothing and exited 0.
+const real = (p) => { try { return fs.realpathSync.native(p); } catch { return path.resolve(p); } };
+if (process.argv[1] && real(process.argv[1]) === real(fileURLToPath(import.meta.url))) {
   try {
     main();
   } catch (e) {
     // A live holder past the wait: the refusal names it, and a stack trace would bury that.
     if (e?.code === 'LOCK_HELD') { console.error(e.message); process.exit(1); }
+    // So would it a state file that refuses to load: those messages name the file, the row and the fix.
+    if (/^(policy|prefixes|md-table): /.test(e?.message ?? '')) { console.error(`lane-alloc REFUSED\n  ${e.message}`); process.exit(1); }
     throw e;
   }
 }

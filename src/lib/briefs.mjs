@@ -234,69 +234,152 @@ const SCOPE_ENDS = /^[-*|\s]*[A-Za-z][A-Za-z()/-]*(?: +[A-Za-z()/-]+)*\*{0,2} *(
 // span on `_handoffs/done-2026-09-07-web-spend1-` and closed it on the next line, but that line
 // opens with plain text and the one before it did not end in a comma, so both rules said "stop" —
 // two of the brief's four declared paths were lost.
-// `scopeDeclarationText` below checks the accumulated declaration text for an open span (an odd
-// backtick count) BEFORE every other terminator, including `SCOPE_ENDS`: a heading or a labelled
-// field cannot legally appear inside an open backtick, so treating one as a terminator there is
-// exactly what truncates the list. Once the span closes, the two rules above resume unchanged.
-function scopeDeclarationText(text, m) {
-  let tail = (m[2] ?? '').replace(/\|\s*$/, '');
-  const lines = text.slice(m.index + m[0].length).split('\n');
+// `declarationText` below checks for an open span (an odd backtick count) BEFORE every other
+// terminator, including `SCOPE_ENDS`: a heading or a labelled field cannot legally appear inside an
+// open backtick, so treating one as a terminator there is exactly what truncates the list. Once the
+// span closes, the rules above resume unchanged.
+//
+// A LIST UNDER THE LABEL IS THE DECLARATION, item by item. Reading only the items that open with a
+// backtick stopped at the first `- src/b.ts` or `- a new file, `src/b.ts`` and lost it and every
+// item after it. An item belongs to the declaration when it is indented under the label, or when the
+// label is not itself a list item; it still ends at one of the brief's own fields.
+const LIST_ITEM = /^\s*(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s+)?/;
+const BRIEF_FIELD = /^(\*\*|(folder|session folder|open the session at|model|why|runs beside|rules stamp|interface|priority|filed|standing|not-before|status|report)\b)/i;
+const indentOf = (line) => line.length - line.trimStart().length;
+const ticksIn = (s) => s.split('`').length - 1;
+
+/**
+ * One declaration's text: the label line's tail plus its continuation lines, joined with `,\n`.
+ * `end` is the last line it used. `whole` is false when part of it could not be seen: a used line
+ * ran past MAX_LINE, or a backtick never closed. What is missing may be a path, so the caller must
+ * not read the rest as though it were the list.
+ */
+function declarationText(lines, at, first, wasCut) {
+  let tail = first.replace(/\|\s*$/, '');
+  let ticks = ticksIn(tail);
   let prev = tail;
-  // lines[0] is the empty remainder of the matched line itself; the candidates start at 1.
-  for (let i = 1; i < lines.length; i++) {
+  let end = at;
+  let whole = !wasCut(at);
+  const labelIndent = indentOf(lines[at]);
+  const labelInList = LIST_ITEM.test(lines[at]);
+  for (let i = at + 1; i < lines.length; i++) {
     const line = lines[i].replace(/\r$/, '');
-    const t = line.trim();
+    let t = line.trim();
     // An odd backtick count means a span is still open. The line is appended RAW, with no
     // separator: it is continuing a token mid-span, not starting a new one, and an inserted ", "
     // would land inside the reconstructed path itself: a wrapped filename must reassemble with no
     // character between the two halves.
-    if ((tail.match(/`/g) || []).length % 2 === 1) {
-      tail += t.replace(/\|\s*$/, '');
-      prev = t;
-      continue;
+    const open = ticks % 2 === 1;
+    if (!open) {
+      if (!t) break;
+      if (/^#{1,6}\s/.test(t) || /^---+\s*$/.test(t) || /^```/.test(t)) break;
+      if (!SCOPE_CONTINUES.test(line)) {
+        const under = indentOf(line) > labelIndent;
+        const body = t.replace(LIST_ITEM, '');
+        const item = LIST_ITEM.test(line) && (under || !labelInList) && /[^\s*,]/.test(tail);
+        if (item && (under || !BRIEF_FIELD.test(body))) {
+          if (!body.includes('`') && !bareWords(body).length) continue; // a note between two paths
+        } else if (SCOPE_ENDS.test(line) || !/,\s*$/.test(prev)) break;
+      }
+      t = t.replace(LIST_ITEM, '');
     }
-    if (!t) break;
-    if (/^#{1,6}\s/.test(t) || /^---+\s*$/.test(t) || /^```/.test(t)) break;
-    const startsTicked = SCOPE_CONTINUES.test(line);
-    if (!startsTicked && SCOPE_ENDS.test(line)) break;
-    if (!startsTicked && !/,\s*$/.test(prev)) break;
-    tail += `, ${t.replace(/\|\s*$/, '')}`;
+    t = t.replace(/\|\s*$/, '');
+    tail += open ? t : `,\n${t}`;
+    ticks += ticksIn(t);
     prev = t;
+    end = i;
+    whole &&= !wasCut(i);
   }
-  return tail;
+  return { tail, end, whole: whole && ticks % 2 === 0 };
 }
 
-/** Every backticked span on the scope line (and its wrapped continuation lines), in source order, unfiltered by repo name. */
-export function scopeTokens(rawText) {
-  const text = capLines(rawText);
-  const m = SCOPE_LINE.exec(text);
-  if (!m) return null;
-  const tail = scopeDeclarationText(text, m);
-  // `none` FOLLOWED BY ANYTHING IS STILL `none` (Gov LAMBDA1, 2026-09-06). A parenthetical note
+const LINK = /(?<![\w/])\[([^[\]\n]*)\]\([^()\n]*\)/g;
+const PATH_WORD = /[/\\]|^\.?[^\s.].*\.[A-Za-z][A-Za-z0-9]{0,9}$|^\.[A-Za-z][\w.-]*$/;
+const NOT_A_PATH = /:\/\/|^(and\/or|n\/a|e\.g|i\.e)$/i;
+
+/**
+ * The paths written OUTSIDE the backticks. `Touches: `src/a.ts`, src/b.ts` declares two files, and
+ * reading only the backticked one let a neighbour onto the other. A word counts when it is shaped
+ * like a path, or when it stands alone between two commas on the label's own line. Prose that
+ * happens to look like a path widens the scope, which is the safe direction.
+ */
+function bareWords(text) {
+  const out = [];
+  text.replace(LINK, '$1').replace(/`[^`]*`/g, '`').split('\n').forEach((line, n) => {
+    for (const piece of line.split(',')) {
+      const words = piece.trim().split(/\s+/)
+        .map((w) => w.replace(/^\((?=[^)]*$)/, '').replace(/^([^(]*)\)([.;:]*)$/, '$1').replace(/[.;:]+$/, ''))
+        .filter((w) => /[\p{L}\p{N}]/u.test(w) && !w.includes('`') && !NOT_A_PATH.test(w));
+      const alone = n === 0 && words.length === 1 && !/[`()]/.test(piece);
+      out.push(...words.filter((w) => alone || PATH_WORD.test(w)));
+    }
+  });
+  return out;
+}
+
+/** One declaration's paths; `[]` for an explicit none, null when nothing in it can be read. */
+function declaredPaths(tail) {
+  // `none` FOLLOWED BY A NOTE IS STILL `none` (Gov LAMBDA1, 2026-09-06). A parenthetical note
   // after the bare word — `Touches: none (verified with \`npm run sync\`)` — is not a second
   // declaration; it is prose explaining the "none". Checked BEFORE the backtick extraction below,
   // because a backticked token sitting inside that parenthetical would otherwise become the ONLY
   // span the regex finds and get read as the declared scope instead of as a note. Measured: the
   // transcript catch-up lane (sync3)'s OPEN record carried a scope of `npm run sync` — a shell
   // command, not a path — lifted straight out of its own "none (...)" note.
+  // ONE note, and nothing after it: `none (so far), then src/a.ts (maybe)` names a file.
   // A `**Touches:**` label closes its bold markers AFTER the colon, not before, so the closing
   // `**` lands inside `tail` itself (SCOPE_LINE only looks for `*{0,2}` ahead of the colon). The
   // backtick-extraction path never notices because it matches backticked spans anywhere in the
   // string; this bare-word check has to strip the same leftover markers explicitly.
-  const bareNone = tail.trim().replace(/^\*+\s*/, '').match(/^(none|nothing|n\/a|read-only|readonly|zero repo files)\s*(\(.*\))?\.?$/i);
-  if (bareNone) return [];
+  const plain = tail.replace(/`/g, '').trim().replace(/^\*+\s*/, '');
+  if (/^(none|nothing|n\/a|read-only|readonly|zero repo files)\s*(\((?:[^()]|\([^()]*\))*\))?\.?$/i.test(plain)) return [];
   const ticked = [...tail.matchAll(/`([^`]+)`/g)].map((x) => x[1].trim());
   const spans = ticked.length
-    ? ticked
-    : tail.split(',').map((x) => x.trim()).filter((x) => x && !/^-+$/.test(x));
+    ? [...ticked, ...bareWords(tail)]
+    : tail.replace(LINK, '$1').split(/[,\n]/).map((x) => x.trim().replace(/([^./\\])\.$/, '$1'));
+  // A dash, an ellipsis or a question mark is a blank somebody filled in. Only a glob and `.`, `..`
+  // and `/` name anything with no letter or digit in them.
+  const paths = spans.filter((x) => /[\p{L}\p{N}*]/u.test(x) || (x !== '' && /^\.{0,2}(\/\.{0,2})*$/.test(x)));
   // One span, and it says "nothing". Two spans do not: `Touches: none, src/x.js` is a brief
   // contradicting itself, and the safe reading of a contradiction is the wider scope, so the token
   // is left in place to be normalized away and the rest of the list stands.
-  if (spans.length === 1 && NO_SCOPE.test(spans[0])) return [];
+  if (paths.length === 1 && NO_SCOPE.test(paths[0])) return [];
   // A `Touches:` line with nothing readable after it declares nothing, so it reads as UNDECLARED and
   // widens to the whole repo. `[]` is reserved for the explicit "none" above and must not be reachable
   // by an empty or unparseable line: the two look identical downstream and mean opposite things.
-  return spans.length ? spans : null;
+  return paths.length ? paths : null;
+}
+
+/**
+ * Every path the brief declares, in source order, unfiltered by repo name: backticked spans and bare
+ * paths, on the label's line and its continuation lines. `[]` is an explicit `none`; null is
+ * undeclared or unreadable, and the allocator holds the whole repo for it.
+ *
+ * EVERY `Touches:` LINE COUNTS. Reading only the first let a template's `Touches: none` in a comment
+ * speak for the real line below it. A later line inside a code fence is an example and is skipped; a
+ * later line that declares nothing adds nothing, but when the FIRST one is blank the brief is
+ * undeclared, whatever follows.
+ */
+export function scopeTokens(rawText) {
+  const rawLines = String(rawText ?? '').split('\n');
+  const lines = capLines(rawText).split('\n');
+  const wasCut = (i) => rawLines[i].length > MAX_LINE && rawLines[i].slice(MAX_LINE).trim() !== '';
+  /** @type {string[]|null} */
+  let paths = null;
+  let fenced = false;
+  for (let i = 0; i < lines.length; i++) {
+    if (/^\s*```/.test(lines[i])) fenced = !fenced;
+    const m = SCOPE_LINE.exec(lines[i]);
+    if (!m || (fenced && paths)) continue;
+    const { tail, end, whole } = declarationText(lines, i, m[2] ?? '', wasCut);
+    if (!whole) return null;
+    const found = declaredPaths(tail);
+    if (!found && !paths) return null;
+    paths ??= [];
+    paths.push(...(found ?? []));
+    i = end;
+  }
+  return paths && [...new Set(paths)];
 }
 
 /**
@@ -498,7 +581,8 @@ export function orderRuleOf(brief) {
 }
 
 export function parseBrief(file, repoNames) {
-  const lines = capLines(fs.readFileSync(file, 'utf8')).split('\n');
+  const raw = fs.readFileSync(file, 'utf8');
+  const lines = capLines(raw).split('\n');
   const text = lines.join('\n');
   if (!BRIEF_MARKER.test(text)) return null; // not a brief
   const block = briefBlock(lines);
@@ -507,7 +591,7 @@ export function parseBrief(file, repoNames) {
     fullPath: file,
     targets: [],
     how: null,
-    scope: scopeTokens(text),
+    scope: scopeTokens(raw), // uncapped, so a declaration the cap would cut short is seen to be
     notBefore: notBeforeOf(text),
     standing: standingOf(text),
     model: modelOf(text),

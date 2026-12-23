@@ -106,6 +106,79 @@ T('lanes: once a lane has closed, its id no longer holds another repo\'s brief',
   assert.equal(cardFor(root, 'Web-TWO2-B.md').firesAfter, null);
 }));
 
+// ---------------------------------------------------------------- every live holder is in the reason
+// `--queued` overrides the reason the dispatcher was shown, so a live overlap missing from that reason
+// is one nobody decided to override.
+const reasonFor = (root, name) => cardFor(root, name).firesAfter ?? '(none: it fires now)';
+
+T('RED-PROOF holders: a Not-Before date does not hide a claim that is live on the same file', () => withWorkspace((root) => {
+  brief(root, 'Web-BETA1-Holder.md', 'web', '`src/a.ts`');
+  opened(root, cardFor(root, 'Web-BETA1-Holder.md'));
+  brief(root, 'Web-LATER1-Dated.md', 'web', '`src/a.ts`\n- **Not-Before:** 2999-01-01');
+  brief(root, 'Web-LATER2-Elsewhere.md', 'web', '`src/z.ts`\n- **Not-Before:** 2999-01-01');
+  assert.match(reasonFor(root, 'Web-LATER1-Dated.md'), /^Not-Before 2999-01-01/);
+  assert.match(reasonFor(root, 'Web-LATER1-Dated.md'), /active claim "chat beta1" — scopes overlap at src\/a\.ts/, `the reason never names the holder: ${reasonFor(root, 'Web-LATER1-Dated.md')}`);
+  assert.doesNotMatch(reasonFor(root, 'Web-LATER2-Elsewhere.md'), /beta1/, 'a claim that overlaps nothing is not a reason');
+}));
+
+T('RED-PROOF holders: two live claims on this lane\'s files are both named', () => withWorkspace((root) => {
+  for (const [name, file] of [['Web-HOLD1-A.md', 'src/a.ts'], ['Web-HOLD2-B.md', 'src/b.ts']]) {
+    brief(root, name, 'web', `\`${file}\``);
+    opened(root, cardFor(root, name));
+  }
+  brief(root, 'Web-WIDE3-Both.md', 'web', '`src`');
+  for (const holder of ['hold1', 'hold2']) assert.match(reasonFor(root, 'Web-WIDE3-Both.md'), new RegExp(`"chat ${holder}"`), `${holder} is live on this scope and missing from: ${reasonFor(root, 'Web-WIDE3-Both.md')}`);
+}));
+
+T('RED-PROOF holders: a full repo does not hide which claim is on the same file', () => withWorkspace((root) => {
+  const file = path.join(root, '_handoffs', '_lanes', 'POLICY.md');
+  for (const [name, touches] of [['Web-HOLD1-A.md', 'src/a.ts'], ['Web-HOLD2-B.md', 'src/b.ts']]) {
+    brief(root, name, 'web', `\`${touches}\``);
+    opened(root, cardFor(root, name));
+  }
+  fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace('| web | 1 | 9 |', '| web | 1 | 2 |'));
+  brief(root, 'Web-NEXT3-Same.md', 'web', '`src/b.ts`');
+  assert.match(reasonFor(root, 'Web-NEXT3-Same.md'), /repo capacity 2/);
+  assert.match(reasonFor(root, 'Web-NEXT3-Same.md'), /"chat hold2" — scopes overlap at src\/b\.ts/, `the cap named one claim and hid the one on this file: ${reasonFor(root, 'Web-NEXT3-Same.md')}`);
+}));
+
+T('RED-PROOF holders: a date does not hide a root lane on the same file, or the same lane id open in another repo', () => withWorkspace((root) => {
+  brief(root, 'Root-DESK1-Sweep.md', 'root', '`web/src/a.ts`');
+  opened(root, cardFor(root, 'Root-DESK1-Sweep.md'));
+  brief(root, 'Api-FIX1-One.md', 'api', '`src/x.ts`');
+  opened(root, cardFor(root, 'Api-FIX1-One.md'));
+  brief(root, 'Web-FIX1-Two.md', 'web', '`src/a.ts`\n- **Not-Before:** 2999-01-01');
+  assert.match(reasonFor(root, 'Web-FIX1-Two.md'), /"chat desk1" on root/, `the root lane is missing from: ${reasonFor(root, 'Web-FIX1-Two.md')}`);
+  assert.match(reasonFor(root, 'Web-FIX1-Two.md'), /lane fix1 is already open on api/);
+}));
+
+T('RED-PROOF holders: reopening a closed lane over a live one says so, in the refusal and in the override note', () => withWorkspace((root) => {
+  // No race anywhere: alpha1 opens and closes short of DONE, beta1 opens on the file it left, and
+  // `open alpha1 --queued` then put two live claims on it with only CLOSED-UNRENAMED ever mentioned.
+  const router = (...args) => spawnSync(process.execPath, [ROUTER, ...args], { env: { ...process.env, PANDORAS_ROOT: root }, encoding: 'utf8' });
+  const git = (...args) => assert.equal(spawnSync('git', ['-C', path.join(root, 'web'), ...args], { encoding: 'utf8' }).status, 0, `git ${args[0]}`);
+  git('init', '-q');
+  git('-c', 'user.name=t', '-c', 'user.email=t@example.com', 'commit', '-q', '--allow-empty', '-m', 'base');
+  git('branch', '-M', 'main');
+  brief(root, 'Web-ALPHA1-First.md', 'web', '`src/a.ts`');
+  assert.equal(router('open', 'Web-ALPHA1-First.md', '--chat', 'Web ALPHA1').status, 0);
+  router('close', 'alpha1', '--apply');
+  brief(root, 'Web-BETA1-Second.md', 'web', '`src/a.ts`\n- **Priority:** 1');
+  const beta = router('open', 'Web-BETA1-Second.md', '--chat', 'Web BETA1');
+  assert.equal(beta.status, 0, beta.stderr);
+
+  const refused = router('open', 'Web-ALPHA1-First.md', '--chat', 'Web ALPHA1');
+  assert.equal(refused.status, 1);
+  assert.match(refused.stderr, /CLOSED-UNRENAMED/);
+  assert.match(refused.stderr, /"Web BETA1"/, 'the refusal never names Web BETA1, which is live on src/a.ts');
+
+  const forced = router('open', 'Web-ALPHA1-First.md', '--chat', 'Web ALPHA1', '--queued');
+  assert.equal(forced.status, 0, `--queued is still a deliberate override: ${forced.stderr}`);
+  const note = fs.readFileSync(path.join(root, '_handoffs', '_lanes', 'LANES.md'), 'utf8').split('\n').find((l) => /OVERRIDE --queued/.test(l)) ?? '';
+  assert.match(note, /CLOSED-UNRENAMED/);
+  assert.match(note, /Web BETA1/, 'the ledger records what was overridden');
+}));
+
 // ---------------------------------------------------------------- the root and the repos inside it
 T('RED-PROOF lanes: a workspace-root lane and a repo lane serialize on the file both would write', () => {
   const pairs = [['`web/src/a.ts`', '`src/a.ts`'], ['`web`', '`src/a.ts`'], ['`web/src`', null], ['`web/package.json`', '`package.json`']];

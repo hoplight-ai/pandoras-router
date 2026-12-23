@@ -15,6 +15,8 @@
 // WAS. Then every question has one lookup — change on main → merge commit → lane → report — and
 // undoing a lane is one command: `git revert -m 1 <merge>`.
 
+import path from 'node:path';
+
 /**
  * Merge commits are usually exempt from a commit-label convention, on the grounds that git writes
  * them and nobody chose the wording. This merge's wording IS chosen. A landing is not a feature, a
@@ -22,6 +24,41 @@
  * should be able to tell the two apart.
  */
 const short = (sha) => String(sha ?? '').slice(0, 8);
+
+/**
+ * A directory as it belongs in a printed command: relative to where the reader is standing, because
+ * with $PANDORAS_ROOT set that need not be the workspace root, and quoted when it holds a character a
+ * shell would split on. Git takes forward slashes on every OS.
+ *
+ * @param {string} dir   absolute
+ * @param {string} [cwd]
+ */
+export function commandPath(dir, cwd = process.cwd()) {
+  const p = (path.relative(cwd, dir) || '.').split(path.sep).join('/');
+  return /^[\w@%+=:,./-]+$/.test(p) ? p : `"${p}"`;
+}
+
+/**
+ * What is wrong with a command line, or null. `land` and `revert` both write to main, so an argument
+ * they cannot place is refused rather than skipped: a misspelled `--dry-run` that is ignored merges.
+ *
+ * @param {string[]} args
+ * @param {{flags:string[], valued?:string[]}} spec   `valued` flags take the argument after them
+ * @returns {string|null}
+ */
+export function argRefusal(args, { flags, valued = [] }) {
+  const lanes = [];
+  for (let i = 0; i < args.length; i++) {
+    if (valued.includes(args[i])) {
+      if (!args[i + 1] || args[i + 1].startsWith('-')) return `${args[i]} needs a value after it.`;
+      i++;
+    } else if (args[i].startsWith('-')) {
+      if (!flags.includes(args[i])) return `unknown option ${args[i]}.`;
+    } else lanes.push(args[i]);
+  }
+  if (lanes.length > 1) return `one lane at a time, got ${lanes.length}: ${lanes.join(', ')}.`;
+  return lanes.length ? null : 'no lane named.';
+}
 
 /**
  * The merge commit message. First line is a git merge subject — `Merge branch '<branch>' into main:
@@ -58,6 +95,27 @@ export function landMessage({ repo, lane, brief = null, report = null, branch, t
     '',
     'Landed by the router. The branch was not moved: its tip stays the record of what this lane wrote.',
   ].join('\n');
+}
+
+/**
+ * `--record` links a lane to a merge somebody made by hand, and `revert` later reverses whatever that
+ * link names. So the merge has to be the one that put THIS lane on main: on main, not already
+ * recorded for the lane, with the branch tip inside what was merged in and not in main before it. A
+ * branch that is gone cannot be measured, and the caller says so instead (`branchTip` null).
+ *
+ * @param {{merge:string, lane:string, branch:string, parentCount:number, onMain:boolean, recorded:boolean, branchTip:string|null, tipMergedIn:boolean, tipBefore:boolean}} p
+ * @returns {{ok:boolean, why:string|null}}
+ */
+export function recordRefusal({ merge, lane, branch, parentCount, onMain, recorded, branchTip, tipMergedIn, tipBefore }) {
+  if (parentCount < 2)
+    return { ok: false, why: `${merge} is not a merge commit (${Math.max(0, parentCount)} parent(s)). A LAND record points at the ONE merge that landed the lane; a fast-forward has no such commit and the ledger must not pretend it does.` };
+  if (!onMain)
+    return { ok: false, why: `${merge} is not on main, so it landed nothing there. Name the merge commit main actually carries.` };
+  if (recorded)
+    return { ok: false, why: `lane "${lane}" already has a LAND record for ${short(merge)}. A second one would leave \`revert\` unable to say which to reverse.` };
+  if (branchTip && !(tipMergedIn && !tipBefore))
+    return { ok: false, why: `${short(merge)} is not the merge that landed ${branch}: ${tipBefore ? 'main already held the branch before it' : `it does not contain the branch tip ${short(branchTip)}`}. Recording it would make \`revert ${lane}\` undo somebody else's work. Find the right one with: git log --merges --first-parent main` };
+  return { ok: true, why: null };
 }
 
 /**

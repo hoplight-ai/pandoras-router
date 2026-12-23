@@ -164,12 +164,12 @@ T('RED-PROOF L2: a second lane id is refused, not dropped in silence', () => wor
 T('RED-PROOF L3: while another process holds the ledger, land waits before it merges, not after', () => workspace(async (w) => {
   w.lane('ceiling1');
   const before = w.head();
-  let run;
-  withLock(w.root, () => {
-    run = w.start(['land', 'ceiling1']);
+  const run = withLock(w.root, () => {
+    const started = w.start(['land', 'ceiling1']);
     const until = Date.now() + 2000;
     while (Date.now() < until && w.head() === before) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
     assert.equal(w.head(), before, 'main carries a merge that no LAND row could be written for');
+    return started;
   });
   assert.equal(await run.done, 0);
   assert.equal(w.rows('LAND').length, 1);

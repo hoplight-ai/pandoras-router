@@ -106,7 +106,8 @@ it finds the LAND record, reverses the merge with `git revert -m 1 <merge>`, and
 record. **It adds a commit; it never rewrites history.** It never force-pushes and never deletes a
 branch, because the lane's branch tip is still the record of what the lane wrote and reverting on
 main doesn't make it untrue. It doesn't push either: it stops after the local commit and prints the
-one line to run next, which is to push the lane's own branch and open a pull request.
+one line to run next, which pushes that commit to a `revert-<lane>` branch to open a pull request
+from. Until that lands, the lane's work is still on the remote's main.
 
 `node src/bin/router.mjs` with no arguments lists the subcommands: `board`, `alloc`, `open`,
 `close`, `land`, `revert`, `claim`, `apply`, `check`. `alloc` and `board` write no record, and

@@ -144,6 +144,18 @@ T('scope path: an ordinary path stays exact, including literal bracket and paren
   assert.equal(both.filter((c) => !c.firesAfter).length, 2, 'two different literal directories still run side by side');
 });
 
+T('RED-PROOF scope path: a path that still opens with the repo\'s own name is held with it and without it', () => {
+  // `./web/x` in repo `web` is the repo spelled from the workspace, or a folder of the repo's own name,
+  // which is how a Python package is laid out. The text does not say which.
+  const pairs = [['./web/src/a.ts', 'src/a.ts'], ['/web/src/a.ts', 'src/a.ts'], ['web/web/core.py', 'web/core.py'], ['./web/core.py', 'web/web/core.py'], ['web/web/web/x.py', 'web/x.py']];
+  for (const [a, b] of pairs) {
+    const [x, y] = [normalizeScope([a], 'web'), normalizeScope([b], 'web')];
+    assert.ok(x.some((p) => y.some((q) => pathsIntersect(p, q))), `${a} reads as ${JSON.stringify(x)}, ${b} as ${JSON.stringify(y)}: two lanes on one file`);
+  }
+  assert.deepEqual(normalizeScope(['./web'], 'web'), [WHOLE_REPO]);
+  assert.deepEqual(normalizeScope(['web/src/a.ts', './website/b.ts'], 'web'), ['src/a.ts', 'website/b.ts'], 'an ordinary path has one reading');
+});
+
 // ---------------------------------------------------------------- run
 let pass = 0;
 const fails = [];

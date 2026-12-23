@@ -197,6 +197,38 @@ T('RED-PROOF lanes: a workspace-root lane and a repo lane serialize on the file 
   });
 });
 
+T('RED-PROOF lanes: a root lane whose declared scope widened holds the repos it may write in', () => {
+  const pairs = [['`web/docs/My Notes.md`', '`docs`'], ['`*/package.json`', '`package.json`'], ['`**/*.md`', '`README.md`'], ['`.`', '`src/a.ts`'], ['`web/src/a.ts', '`src/a.ts`']];
+  for (const [rootTouches, webTouches] of pairs) withWorkspace((root) => {
+    brief(root, 'Root-DESK1-Sweep.md', 'root', rootTouches);
+    brief(root, 'Web-PAGE2-Edit.md', 'web', webTouches);
+    assert.equal(firing(root).length, 1, `root ${rootTouches} and web ${webTouches}: both fire`);
+    opened(root, cardFor(root, 'Root-DESK1-Sweep.md')); // and still does once it is only a ledger row
+    assert.ok(cardFor(root, 'Web-PAGE2-Edit.md').firesAfter, `web ${webTouches} fires while root ${rootTouches} is open`);
+  });
+});
+
+T('lanes: a root lane with no Touches line holds the root\'s own files and no repo', () => withWorkspace((root) => {
+  brief(root, 'Root-DESK1-Sweep.md', 'root', null);
+  brief(root, 'Web-PAGE2-Edit.md', 'web', '`src/a.ts`');
+  assert.equal(firing(root).length, 2);
+}));
+
+T('RED-PROOF lanes: two lane ids that give one checkout name never both fire', () => withWorkspace((root) => {
+  brief(root, 'fix login.md', 'web', '`src/a.ts`');
+  brief(root, 'fix~login.md', 'web', '`src/b.ts`');
+  const cards = gather({ root, limit: 99 }).cards;
+  assert.notEqual(cards[0].lane, cards[1].lane, 'fixture: the ids differ');
+  assert.equal(cards[0].checkout, cards[1].checkout, 'fixture: the checkout does not');
+  assert.equal(firing(root).length, 1, `both would open ${cards[0].checkout}`);
+}));
+
+T('RED-PROOF alloc: the card says why a declared scope reads as the whole repo', () => withWorkspace((root) => {
+  brief(root, 'Web-PAGE2-Edit.md', 'web', '`docs/My Notes.md`');
+  const line = alloc(root).stdout.split('\n').find((l) => /│ {2}scope/.test(l));
+  assert.match(line, /could not be read as one path/, line);
+}));
+
 T('lanes: a root lane on the workspace\'s own files runs beside every repo', () => withWorkspace((root) => {
   brief(root, 'Root-DESK1-Notes.md', 'root', '`notes/x.md`');
   brief(root, 'Web-PAGE2-Edit.md', 'web', '`src/a.ts`');

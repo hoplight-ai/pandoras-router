@@ -94,6 +94,35 @@ T('RED-PROOF declaration: a backticked dash declares nothing, and nothing readab
   for (const all of ['.', '`./`', '`/`', '**', '*']) assert.deepEqual(scopeOf(`Touches: ${all}`), [WHOLE_REPO]);
 });
 
+T('RED-PROOF declaration: a one-word item, or one that opens like a brief field, is still an item of the list', () => {
+  const list = (item) => `**Touches:**\n- \`src/a.ts\`\n- ${item}\n- \`src/z.ts\``;
+  for (const [item, file] of [
+    ['Makefile', 'Makefile'], ['tests', 'tests/x.mjs'], ['Makefile (new)', 'Makefile'], ['tests: add the pool case', 'tests/x.mjs'], ['the Makefile', 'Makefile'],
+    ['model/user.ts', 'model/user.ts'], ['report template `docs/r.md`', 'docs/r.md'], ['status page: `src/status.ts`', 'src/status.ts'],
+    ['**new:** `src/n.ts`', 'src/n.ts'], ['**new:** src/n.ts', 'src/n.ts'], ['**new:** `Makefile`', 'Makefile'],
+  ]) holds(list(item), 'src/a.ts', file, 'src/z.ts');
+  // an item that names no path is stepped over, and does not end the list
+  holds(list('**careful:** keep this one small'), 'src/z.ts');
+  // the brief's own fields still end it, bold or not
+  for (const field of ['**Model:** `medium`', 'Report: `docs/r.md`', '**Folder:** `web/x`', '**Runs beside** (if any): `api`'])
+    assert.deepEqual(scopeTokens(list(field)), ['src/a.ts'], field);
+});
+
+T('RED-PROOF declaration: a bare name joined on by a word, not a comma, is held', () => {
+  for (const [rest, file] of [['and Makefile', 'Makefile'], ['and tests', 'tests/x.mjs'], ['plus tests', 'tests/x.mjs'], ['& Makefile', 'Makefile'], ['+ Makefile', 'Makefile'],
+    ['(new) and the tests (new)', 'tests/x.mjs'], [', tests (new)', 'tests/x.mjs'], [',\nMakefile', 'Makefile'], [', *', 'any/file.ts']])
+    holds(`Touches: \`src/a.ts\` ${rest}`, 'src/a.ts', file);
+});
+
+T('RED-PROOF declaration: a command or a snippet quoted inside a note does not take the whole repo', () => {
+  for (const note of ['(run `npm test` after)', '(the `foo bar` helper)', '(`export function foo()`)', '(adds `limit: 4`)'])
+    assert.deepEqual(scopeOf(`Touches: \`src/a.ts\` ${note}`), ['src/a.ts'], note);
+  // but a path with a space in it is a path wherever it stands, and so is anything outside a note
+  assert.deepEqual(scopeOf('Touches: `src/a.ts` (and `docs/my notes.md`)'), [WHOLE_REPO]);
+  assert.deepEqual(scopeOf('Touches: `src/a.ts`, `my notes`'), [WHOLE_REPO]);
+  assert.deepEqual(scopeOf('Touches: `src/a.ts` (new), `my notes` (new)'), [WHOLE_REPO]);
+});
+
 T('declaration: prose, notes and neighbouring fields are not read as paths', () => {
   assert.deepEqual(scopeTokens('Touches: `src/a.ts` (new), `src/b.ts` (read first, edit only if cheap).'), ['src/a.ts', 'src/b.ts']);
   assert.deepEqual(scopeTokens('Touches: `src/a.ts` and `src/b.ts`, e.g. for the pool'), ['src/a.ts', 'src/b.ts']);
@@ -110,6 +139,7 @@ T('declaration: hostile input stays inside two seconds', () => {
   const many = (s, n) => s.repeat(n);
   for (const text of [
     `Touches: none ${many('(', 3900)}`, `Touches: none (${many('a(b)', 900)}`, `Touches: ${many('[', 3900)}`,
+    `Touches: \`a/b\`\n${many(`- ${many('(a `b c` ', 400)}\n`, 50)}`, `Touches: \`a/b\` ${many('a - ', 990)}`, `Touches: \`a/b\`\n${many('- the `x y`\n', 20000)}`,
     many('Touches: `a/b`\n', 20000), `Touches: \`a/b\`\n${many('- c/d e\n', 20000)}`, `Touches: \`\n${many('x\n', 20000)}`,
   ]) {
     const t0 = Date.now();

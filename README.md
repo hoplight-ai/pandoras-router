@@ -133,7 +133,9 @@ DONE requires all of them, so anything else is PARTIAL with the failing gates na
 own STATUS word is an eighth input that can only lower the grade. Three things stop a close outright
 and write nothing: no STATUS word, DONE with no `Evidence:` line, and DONE beside a skipped or
 deferred step that no `overruled:` line answers. `close` measures and prints; `close --apply` also
-renames the brief, appends the CLOSE record and releases the claim. `live` is the gate none of the
+renames the brief, appends the CLOSE record and releases the claim. The grade is the one measured
+before that rename, so a brief still wearing its live name closes PARTIAL on `renamed`; give it its
+`consumed-` prefix first if you want DONE. `live` is the gate none of the
 tools in [docs/PRIOR-ART.md](docs/PRIOR-ART.md) runs: it sends a GET and grades what came back, in
 the one form the repo's `verify` column names: a commit echo in a JSON field or a response header
 (neither can pass on stale bytes), a served string (best-effort, and its verdict says so), an npm
@@ -163,7 +165,8 @@ Read further: [Design notes](docs/DESIGN-NOTES.md), [Threat model](docs/THREAT-M
 [Gate matrix](docs/gates.json), [How the liveness gate reads a response](docs/LIVENESS.md),
 [which modules track the private tree this was extracted from and which are forked on
 purpose](docs/adr/0001-shared-and-forked-modules.md), where `npm run shared:check` compares the four
-meant to match and names any that differ (it reports, it never copies), and
+meant to match and names any that differ (it reports, it never copies, and it says it skipped unless
+`PANDORAS_SIBLING_LIB` names the other copy), and
 [Prior art](docs/PRIOR-ART.md).
 
 ## Prior art
@@ -220,9 +223,11 @@ from.
 
 So run it out of the clone. `node src/bin/router.mjs <subcommand>` works with nothing installed at
 all, and is how every example in this README is run. The package does declare a `pandoras-router`
-binary pointing at that file, so `npm link` inside the clone, or an install straight from the git
-URL, puts that name on your path. Both take the code from this repository, not from the registry.
-When a release is cut, this section will say so and name the version.
+binary pointing at that file, so `npm link` inside the clone, or a global install straight from the
+git URL (`npm install -g git+https://github.com/hoplight-ai/pandoras-router.git`), puts that name on
+your path. Both take the code from this repository, not from the registry. The next steps the tool
+prints use that name; without it on your path, type `node src/bin/router.mjs` in its place. When a
+release is cut, this section will say so and name the version.
 
 Every driver resolves the workspace root, the directory holding `_handoffs/` and your repos, from
 `$PANDORAS_ROOT`, falling back to the current directory. The package's own install location is never

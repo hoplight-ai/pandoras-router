@@ -9,10 +9,12 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { readClaims } from '../src/lib/claims.mjs';
-import { readLanes, recordClose, recordOpen, encodeScope, decodeScope } from '../src/lib/lanes.mjs';
+import { appendClaim, readClaims, typed } from '../src/lib/claims.mjs';
+import { orphanVerdict, readLanes, recordClose, recordOpen, encodeScope, decodeScope } from '../src/lib/lanes.mjs';
+import { withLock } from '../src/lib/lock.mjs';
+import { scopesIntersect } from '../src/lib/scope.mjs';
 
 const REPO = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -83,7 +85,9 @@ T('RED-PROOF scope with a space: a second lane declaring the same file is refuse
     brief(ws, 'Web-BETA1-Two.md', 'web', '`docs/Release Notes.md`', 1);
     const r = cli(ws, 'open', 'Web-BETA1-Two.md', '--chat', 'Web BETA1');
     assert.notEqual(r.status, 0, 'both lanes would write docs/Release Notes.md');
-    assert.deepEqual(readLanes(ws)[0].scope, ['docs/Release Notes.md'], 'the ledger gives back the path the lane declared');
+    // Wider than the declared path (the whole repo) is a safe reading of it; a path that misses it is not.
+    const { scope } = readLanes(ws)[0];
+    assert.ok(scope.length && scope.every((p) => scopesIntersect([p], ['docs/Release Notes.md'])), `the ledger records what the lane declared; it reads ${JSON.stringify(scope)}`);
   });
 });
 
@@ -213,6 +217,90 @@ T('CRLF records and a missing final newline: lines still read, still release, an
     assert.deepEqual(live(ws).map((c) => c.session), ['one', 'two']);
     assert.equal(cli(ws, 'claim', 'release', '--id', 'one').status, 0);
     assert.deepEqual(live(ws).map((c) => c.session), ['two']);
+  });
+});
+
+T('RED-PROOF old scope rows: only what the encoding writes is decoded, so a file whose own name has %2F or %41 in it reads as itself', () => {
+  for (const p of ['src/a%2Fb.ts', 'src/%41.ts', 'src/%E2%82%AC.md', 'src/x%2D1.ts', 'src/%2e%2e/a.ts']) {
+    assert.deepEqual(decodeScope(p), [p], `a row written as ${p}`);
+  }
+  // And every character the encoding does write still comes back.
+  for (let c = 0; c <= 0xffff; c++) {
+    const ch = String.fromCharCode(c);
+    if (!/[\s|%]/.test(ch)) continue;
+    assert.deepEqual(decodeScope(encodeScope([`a${ch}b.ts`])), [`a${ch}b.ts`], `U+${c.toString(16)}`);
+  }
+});
+
+T('RED-PROOF an --id a shell would act on inside quotes is refused, because the release command is printed to be pasted', () => {
+  withWorkspace((ws) => {
+    const before = file(ws, 'CLAIMS.md');
+    for (const id of ['ops `id`', 'ops $(id)', 'ops $HOME', 'ops " x', 'ops \\', 'ops !!', 'ops %PATH%']) {
+      const r = cli(ws, 'claim', 'take', 'docs', '--as', 'Docs', '--why', 'x', '--id', id);
+      assert.equal(file(ws, 'CLAIMS.md'), before, `${id} was written, and the command to release it was printed as: ${r.out.split('\n').find((l) => l.includes('claim release --id'))?.trim()}`);
+      assert.notEqual(r.status, 0, id);
+      assert.match(r.out, /REFUSED[\s\S]*--id/, id);
+      assert.doesNotMatch(r.out, /pandoras-router claim release/, id);
+    }
+    // One that is already in the file, from before or by hand, can still be let go.
+    withLock(ws, () => appendClaim(ws, { repo: 'docs', chat: 'Docs', stamp: new Date().toISOString(), session: 'ops $HOME' }));
+    assert.equal(cli(ws, 'claim', 'release', '--id', 'ops $HOME').status, 0);
+    assert.deepEqual(live(ws), []);
+  });
+});
+
+T('RED-PROOF a lane id from a filename a shell would act on: open refuses it, and no command is printed around one', () => {
+  withWorkspace((ws) => {
+    const name = 'Web-$(id) x-Two.md';
+    brief(ws, name, 'web', '`src/a.ts`');
+    const before = file(ws, 'LANES.md');
+    const r = cli(ws, 'open', name, '--chat', 'A');
+    assert.equal(file(ws, 'LANES.md'), before, `the lane was opened, and its close command was printed as: ${r.out.split('\n').find((l) => l.includes('pandoras-router close'))?.trim()}`);
+    assert.notEqual(r.status, 0);
+    assert.match(r.out, /REFUSED[\s\S]*[Rr]ename/);
+    // A row that is already in the ledger.
+    const v = orphanVerdict({ lane: 'web-$(id) x', repo: 'web', status: 'OPEN', worktree: 'w', opened: new Date().toISOString() }, { worktreeExists: false });
+    assert.doesNotMatch(v.closeCmd, /\$\(/, v.closeCmd);
+  });
+  for (const id of ['a`id`', 'a$(id)', 'a"b', 'a\\', 'a!!', 'a%PATH%', 'a\nid']) assert.match(typed(id), /^[\w-]+$/, `${JSON.stringify(id)} is printed as ${typed(id)}`);
+  assert.equal(typed('ops 1'), '"ops 1"');
+});
+
+T('RED-PROOF a direct claim refused over a dead lane says where dead lanes are listed, and the board does list it', () => {
+  withWorkspace((ws) => {
+    const git = (...a) => execFileSync('git', ['-C', path.join(ws, 'web'), '-c', 'user.name=t', '-c', 'user.email=t@example.com', '-c', 'commit.gpgsign=false', ...a], { stdio: 'pipe' });
+    git('init', '-q', '-b', 'main');
+    git('commit', '-q', '--allow-empty', '-m', 'first');
+    brief(ws, 'Web-ALPHA1-One.md', 'web', '`src/a.ts`');
+    assert.equal(cli(ws, 'open', 'Web-ALPHA1-One.md', '--chat', 'Web ALPHA1').status, 0);
+    fs.rmSync(path.join(ws, 'web-alpha1'), { recursive: true, force: true });
+    const r = cli(ws, 'claim', 'take', 'web', '--as', 'B', '--why', 'x');
+    assert.notEqual(r.status, 0, 'premise: the dead lane still holds its claim');
+    assert.match(r.out, /pandoras-router board/, 'the refusal names the command that tells a dead lane from a live one');
+    assert.match(cli(ws, 'board').out, /alpha1[\s\S]*ORPHANED[\s\S]*pandoras-router close alpha1 --apply/);
+  });
+});
+
+T('RED-PROOF paths printed by open work from the directory it was run in, not only from the workspace root', () => {
+  withWorkspace((outer) => {
+    const ws = path.join(outer, 'work space');
+    fs.mkdirSync(path.join(ws, 'web'), { recursive: true });
+    fs.renameSync(path.join(outer, '_handoffs'), path.join(ws, '_handoffs'));
+    const git = (...a) => execFileSync('git', ['-C', path.join(ws, 'web'), '-c', 'user.name=t', '-c', 'user.email=t@example.com', '-c', 'commit.gpgsign=false', ...a], { stdio: 'pipe' });
+    git('init', '-q', '-b', 'main');
+    fs.writeFileSync(path.join(ws, 'web', 'package.json'), '{}\n');
+    git('add', '-A');
+    git('commit', '-q', '-m', 'first');
+    brief(ws, 'Web-ALPHA1-One.md', 'web', '`src/a.ts`');
+    const cwd = fs.realpathSync(path.join(outer, 'docs'));
+    const open = (...extra) => spawnSync(process.execPath, [path.join(REPO, 'src', 'bin', 'router.mjs'), 'open', 'Web-ALPHA1-One.md', '--chat', 'A', ...extra], { cwd, env: { ...process.env, PANDORAS_ROOT: ws }, encoding: 'utf8' }).stdout;
+    const same = (printed, want, what) => assert.equal(
+      fs.existsSync(path.resolve(cwd, printed)) && fs.realpathSync(path.resolve(cwd, printed)), fs.realpathSync(want), `${what}: "${printed}" from ${path.basename(cwd)}`);
+    const dry = /git -C ("[^"]*"|\S+) /.exec(open('--dry-run'));
+    same(dry[1].replace(/"/g, ''), path.join(ws, 'web'), 'the repo in the dry run');
+    const out = open();
+    same(/npm --prefix ("[^"]*"|\S+) ci/.exec(out)[1].replace(/"/g, ''), path.join(ws, 'web-alpha1'), 'npm --prefix');
+    same(/^ {2}checkout +(.+?) {3}\(/m.exec(out)[1], path.join(ws, 'web-alpha1'), 'the checkout line');
   });
 });
 

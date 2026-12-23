@@ -38,7 +38,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 // Imported, never restated: ORPHANED is STALE-CLAIM one layer up and the two must not drift.
-import { CLAIM_ACTIVE_HOURS, cellText } from './claims.mjs';
+import { CLAIM_ACTIVE_HOURS, cellText, typed } from './claims.mjs';
 import { withLock, writeStateFile } from './lock.mjs';
 
 export function lanesFile(root) {
@@ -403,7 +403,7 @@ export function orphanVerdict(lane, probe = {}) {
   return {
     why,
     headline: `ORPHANED, slot freed, work state UNKNOWN — ${why}`,
-    closeCmd: `pandoras-router close ${lane.lane}`,
+    closeCmd: `pandoras-router close ${typed(lane.lane)} --apply`,
   };
 }
 
@@ -449,7 +449,7 @@ export function reportedUnlandedVerdict(lane, probe = {}) {
   }
 
   const ageText = ageHours == null ? 'age unknown' : `filed ${ageHours.toFixed(1)}h ago`;
-  const landCmd = `pandoras-router land ${lane.lane}`;
+  const landCmd = `pandoras-router land ${typed(lane.lane)}`;
   const why = `its declared report ${lane.report} is on the bridge but its branch ${lane.branch} is not yet merged into main`;
 
   return {

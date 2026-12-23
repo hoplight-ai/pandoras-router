@@ -39,6 +39,7 @@ import {
   rewriteClaims,
   releaseClaim,
   cellText,
+  typed,
   CLAIM_ACTIVE_HOURS,
 } from '../lib/claims.mjs';
 import { readArgs } from '../lib/open.mjs';
@@ -158,7 +159,7 @@ function take(argv) {
     const preamble = [
       `# HAND-TAKEN ${localDate(now)} by \`claim take\`, NOT a lane-open. There is no brief and no worktree.`,
       `# WHY: ${why}`,
-      '# Release it with: pandoras-router claim release --id ' + session,
+      '# Release it with: pandoras-router claim release --id ' + typed(session),
     ].join('\n');
 
     const line = `${repo} | ${chat} | ${stamp} | ${session}`;
@@ -177,7 +178,7 @@ function take(argv) {
   console.log(`  why: ${why}`);
   console.log('');
   console.log('  Release it on stop clean. A claim you forget is a repo nobody else can fire:');
-  console.log(`    pandoras-router claim release --id ${session}`);
+  console.log(`    pandoras-router claim release --id ${typed(session)}`);
 }
 
 // ------------------------------------------------------------------ release
@@ -198,11 +199,12 @@ function release(argv) {
     // kind of stale advice this seat spends its board reads cleaning up. The house convention in this
     // file is that a released block STAYS as history and gains a RELEASED line, so do that: rewrite the
     // instruction in place rather than deleting the block.
-    const marker = `# Release it with: pandoras-router claim release --id ${id}`;
+    // Both spellings: an id with a space in it was written without quotes until they were added.
+    const markers = [id, typed(id)].map((x) => `# Release it with: pandoras-router claim release --id ${x}`);
     // Whole lines only: `--id ops` is also how the instruction for a live `--id ops-2` begins.
     const done = `# RELEASED ${localDate(new Date())} by \`claim release --id ${id}\`. Not held any more.`;
     rewriteClaims(ROOT, (text) => ({
-      text: text.split('\n').map((l) => (l.trimEnd() === marker ? done : l)).join('\n'),
+      text: text.split('\n').map((l) => (markers.includes(l.trimEnd()) ? done : l)).join('\n'),
     }));
     return out;
   });

@@ -41,7 +41,7 @@ import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { gather, decide } from './lane-alloc.mjs';
 import { git, isRepo, repoDirFor } from '../lib/gitread.mjs';
-import { appendClaim, releaseClaim, activeWriters, cellText } from '../lib/claims.mjs';
+import { appendClaim, releaseClaim, activeWriters, cellText, typed } from '../lib/claims.mjs';
 import { recordOpen, recordNote, readLanes, encodeScope } from '../lib/lanes.mjs';
 import { laneOpenPlan, openRefusal, openCasVerdict, resumeVerdict, readArgs, IN_PLACE } from '../lib/open.mjs';
 import { laneKey } from '../lib/lanes.mjs';
@@ -461,10 +461,10 @@ function main() {
         // checkout already in place, so which of the two it was is looked at rather than assumed.
         const left = fs.existsSync(checkoutDir);
         const released = releaseClaim(ROOT, session);
-        recordNote(ROOT, card.lane, `WORKTREE-FAILED: git worktree add failed after the claim and OPEN row were written; ${released.length} claim line(s) released. Record the CLOSE with: pandoras-router close ${card.lane}`);
+        recordNote(ROOT, card.lane, `WORKTREE-FAILED: git worktree add failed after the claim and OPEN row were written; ${released.length} claim line(s) released. Record the CLOSE with: pandoras-router close ${typed(card.lane)} --apply`);
         return { refusal: `git worktree add failed for ${card.checkout}, after the claim and the OPEN row were written.\n  The claim was released (commented, in CLAIMS.md) and a WORKTREE-FAILED note is in LANES.md.\n  ${left
           ? `git left a checkout at ${card.checkout} before it failed (a post-checkout hook does this). Nothing here removed it.`
-          : 'The OPEN row stands with no checkout, which the board reads as an orphan with its slot freed.'}\n  Record the CLOSE with: pandoras-router close ${card.lane}` };
+          : 'The OPEN row stands with no checkout, which the board reads as an orphan with its slot freed.'}\n  Record the CLOSE with: pandoras-router close ${typed(card.lane)} --apply` };
       }
     }
     return { p, claimLine, ledgerLine, overrode: freshCard.firesAfter };
@@ -550,7 +550,9 @@ function main() {
   console.log(inPlace
     ? `  Work in ${card.repo} itself — there is no checkout and no branch, so nothing here is\n  recoverable by commit. Read a file before you overwrite it. Close it with:`
     : '  A LANE WORKER opens its session INSIDE that checkout and runs bare commands there.\n  A DISPATCHER does not. Stay in the repo\'s own working copy and reach this checkout by path,\n  because closing the lane later removes this directory and would take the session with it.\n  Close it with:');
-  console.log(`    pandoras-router close ${card.lane} --status DONE`);
+  // `--apply` is what records it. This printed `--status DONE`, which close has never read: the gates
+  // decide the grade, and without --apply they only measure.
+  console.log(`    pandoras-router close ${typed(card.lane)} --apply`);
   // Asked a SECOND time, against the disk as it stands now rather than against the answer above: an
   // install that ran and failed leaves the checkout in exactly the state this warning is for.
   if (installPlan({ inPlace, hasPackageJson: pkgHere, hasModules: fs.existsSync(path.join(checkoutDir, 'node_modules')), install: false }).warn) {
@@ -558,7 +560,7 @@ function main() {
     console.log('  THIS CHECKOUT HAS NO node_modules, so its first gate run will report crashed rows that');
     console.log('  look exactly like a broken main, and the close\'s build gate will record skip. Run this');
     console.log('  BEFORE you believe any red, and before any build, gate or hermetic run:');
-    console.log(`      npm --prefix ${card.checkout} ci`);
+    console.log(`      npm --prefix ${typed(card.checkout)} ci`);
     console.log('  Or re-open with --install next time and this script does it.');
   }
 }

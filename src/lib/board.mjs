@@ -11,7 +11,7 @@
 // the same split lane-alloc.mjs's decide() uses for orphanVerdict. This function then calls
 // orphanVerdict itself and prints its verdict verbatim, never inventing a second opinion.
 
-import { sameLaneTwice } from './claims.mjs';
+import { sameLaneTwice, typed } from './claims.mjs';
 import { orphanVerdict, closedUnrenamedVerdict, recentCloses as recentClosesOf } from './lanes.mjs';
 
 /** @param {string|null|undefined} iso @param {number} now @returns {number|null} */
@@ -143,7 +143,7 @@ function orphanedOf(lanes, claims, probes, now) {
       out.push({
         lane: l.lane, repo: l.repo, why,
         headline: `ORPHANED, slot freed, work state UNKNOWN — ${why}`,
-        closeCmd: `pandoras-router close ${l.lane}`,
+        closeCmd: `pandoras-router close ${typed(l.lane)} --apply`,
       });
     }
   }

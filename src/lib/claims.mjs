@@ -89,6 +89,9 @@ export const CLAIM_ADJUDICATION =
  */
 export const cellText = (v) => String(v ?? '').replace(/\s*[\r\n]+\s*/g, ' ').replace(/\|/g, '/').trim();
 
+/** A lane or claim id as it has to be typed in a printed command: quoted when a shell would split it. */
+export const typed = (id) => (/^[\w./:@-]+$/.test(id) ? id : `"${id}"`);
+
 export function claimsFile(root) {
   return path.join(root, '_handoffs', '_lanes', 'CLAIMS.md');
 }

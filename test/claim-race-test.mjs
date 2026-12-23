@@ -12,7 +12,7 @@ import { spawn, spawnSync, execFileSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { acquireLock } from '../src/lib/lock.mjs';
 import { readClaims } from '../src/lib/claims.mjs';
-import { readLanes } from '../src/lib/lanes.mjs';
+import { readLanes, recordOpen } from '../src/lib/lanes.mjs';
 
 const REPO = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 const ROUTER = path.join(REPO, 'src', 'bin', 'router.mjs');
@@ -226,6 +226,82 @@ T('RED-PROOF a queued open names every live holder it would run beside, because 
     for (const who of ['First holder', 'Second holder']) assert.ok(r.out.includes(who), `the refusal leaves out "${who}": ${r.out.split('\n').slice(0, 3).join(' / ')}`);
   });
 });
+
+/** A preload that makes calls on one state file fail with EPERM: call number AT only, or every call of ONLY. */
+const FAULTS = `
+  import fs from 'node:fs';
+  import path from 'node:path';
+  const { FAULT_FILE, FAULT_AT, FAULT_ONLY, FAULT_FIRED } = process.env;
+  const mark = fs.writeFileSync;
+  let calls = 0;
+  for (const name of ['existsSync', 'statSync', 'readFileSync', 'writeFileSync', 'renameSync']) {
+    const real = fs[name];
+    fs[name] = (p, ...rest) => {
+      if (!path.basename(String(p)).startsWith(FAULT_FILE)) return real(p, ...rest);
+      if (FAULT_ONLY ? name !== FAULT_ONLY : ++calls !== Number(FAULT_AT)) return real(p, ...rest);
+      mark(FAULT_FIRED, name);
+      if (name === 'existsSync') return false;
+      throw Object.assign(new Error('EPERM: simulated sharing violation, ' + name), { code: 'EPERM' });
+    };
+  }
+`;
+
+/** Run one `open` with a fault in it, over a ledger that already has a record in it. Says what is wrong with how it ended. */
+function openWithFault(ws, preload, env) {
+  brief(ws, 'Web-ALPHA1-One.md', 'web', '`src/a.ts`');
+  const ledger = path.join(ws, '_handoffs', '_lanes', 'LANES.md');
+  recordOpen(ws, { lane: 'old1', repo: 'docs', report: 'r.md', scope: ['a.ts'], session: 'dispatch-lane-old1', stamp: '2026-09-01T00:00:00Z' });
+  const before = fs.readFileSync(ledger, 'utf8');
+  const fired = path.join(ws, 'fired');
+  const args = ['Web-ALPHA1-One.md', '--chat', 'A'];
+  const r = cli(ws, ['lane-open.mjs', ...args], { preload, env: { ...env, FAULT_FIRED: fired } });
+  const held = claims(ws).length;
+  const open = readLanes(ws).filter((l) => l.lane === 'alpha1' && l.status === 'OPEN').length;
+  const wrong = [];
+  if (/\n\s+at /.test(r.out)) wrong.push('a stack trace');
+  if (!fs.readFileSync(ledger, 'utf8').startsWith(before)) wrong.push('the ledger lost what was in it');
+  if (r.status === 0 ? !(held === 1 && open === 1) : !(held === 0 && open === 0)) wrong.push(`exit ${r.status} with claims=${held} open=${open}`);
+  return { ...r, wrong, retry: () => cli(ws, ['open', ...args]), fired: fs.existsSync(fired) ? fs.readFileSync(fired, 'utf8') : null };
+}
+
+async function withFaults(fn) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pandoras-fault-'));
+  try {
+    const preload = path.join(dir, 'fault.mjs');
+    fs.writeFileSync(preload, FAULTS);
+    return await fn(preload);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+}
+
+T('RED-PROOF one sharing violation at any call on LANES.md or CLAIMS.md during open: the lane opens whole or nothing is left behind', () => withFaults(async (preload) => {
+  const bad = [];
+  for (const file of ['LANES.md', 'CLAIMS.md']) {
+    let at = 1;
+    for (let fired = true; fired && at <= 60; at++) {
+      await withWorkspace((ws) => {
+        const r = openWithFault(ws, preload, { FAULT_FILE: file, FAULT_AT: String(at) });
+        fired = r.fired !== null;
+        if (r.wrong.length) bad.push(`${file} call ${at} (${r.fired}): ${r.wrong.join(', ')}`);
+      });
+    }
+    assert.ok(at > 4 && at < 60, `premise: the fault reached several calls on ${file} and then ran past the last one (stopped at ${at})`);
+  }
+  assert.deepEqual(bad, [], bad.join('; '));
+}));
+
+T('RED-PROOF a ledger that cannot be written: open takes its claim back and refuses by name, and the retry opens', () => withFaults(async (preload) => {
+  for (const only of ['writeFileSync', 'renameSync']) {
+    await withWorkspace((ws) => {
+      const r = openWithFault(ws, preload, { FAULT_FILE: 'LANES.md', FAULT_ONLY: only });
+      assert.equal(r.fired, only, 'premise: the fault fired');
+      assert.notEqual(r.status, 0, only);
+      assert.deepEqual(r.wrong, [], `${only}: ${r.wrong.join(', ')}`);
+      assert.match(r.out, /REFUSED[\s\S]*LANES\.md[\s\S]*EPERM/, only);
+      const again = r.retry();
+      assert.equal(again.status, 0, again.out);
+    });
+  }
+}));
 
 // ---------------------------------------------------------------- run
 let pass = 0;

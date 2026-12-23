@@ -31,7 +31,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { readLanes, append } from '../lib/lanes.mjs';
+import { readLanes, append, lanesFile } from '../lib/lanes.mjs';
 import { git, repoDirFor, isRepo, headSha, branchOf, dirtyCount } from '../lib/gitread.mjs';
 import { loadPolicy, repoPolicy } from '../lib/policy.mjs';
 import { loadPrefixes, classify } from '../lib/prefixes.mjs';
@@ -104,7 +104,11 @@ function main() {
       // Full ref names, for the reason given at `tip`. A lane merged on the host is on main once it has
       // been fetched, whether or not anybody has pulled it into the local branch yet.
       const onLocalMain = inside(merge, 'refs/heads/main');
-      const recordedBy = readLanes(ROOT).filter((r) => r.land?.merge === merge).map((r) => r.lane);
+      // Off the LAND rows themselves: the folded lane keeps only its last one, and an earlier merge of
+      // another lane is still that lane's. A ledger that is not there yet has no rows.
+      const ledger = fs.existsSync(lanesFile(ROOT)) ? fs.readFileSync(lanesFile(ROOT), 'utf8') : '';
+      const landed = ledger.split('\n').map((l) => l.split('|').map((c) => c.trim())).filter((c) => c[0] === 'LAND' && c[5] === merge);
+      const recordedBy = landed.map((c) => c[1]);
       const refusal = recordRefusal({
         merge, lane, branch: rec.branch, parentCount: parents.length,
         onMain: onLocalMain || inside(merge, 'refs/remotes/origin/main'),

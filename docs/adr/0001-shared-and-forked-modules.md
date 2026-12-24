@@ -17,7 +17,7 @@ repository, which is a disclosure, not a merge.
 ## Decision
 
 Every module in `src/lib/` belongs to exactly one of four groups. The group decides what happens
-when one side changes. All twenty-three are listed; a module missing from this record is a defect in
+when one side changes. All twenty-four are listed; a module missing from this record is a defect in
 the record.
 
 ### 1. Shared logic — the same statements on both sides, and a difference is drift
@@ -72,7 +72,7 @@ other would undo the extraction or publish the path.
 
 ### 4. Public only — nothing on the other side to compare
 
-`build.mjs`, `liveness.mjs`, `lock.mjs`, `report-check.mjs`.
+`build.mjs`, `liveness.mjs`, `lock.mjs`, `report-check.mjs`, `survival.mjs`.
 
 No counterpart file exists in the private tree, so there is nothing for a drift check to read.
 `lock.mjs` is worth naming: it reads like a leaf module and belongs in group 1 by shape, but the

@@ -12,9 +12,19 @@
 //     configured workspace prefixes (none by default).
 //   - trailing `/` dropped; repeated `/` collapsed; `.` and `..` segments resolved, so
 //     `src/../lib/x.ts` IS `lib/x.ts`.
+//   - `\` is a separator, so `src\x.ts` IS `src/x.ts`.
+//   - a path quoted from the workspace root, by a configured prefix or as an absolute path under the
+//     root the caller passes, is read from that root. If it lands outside this repo it is the WHOLE
+//     REPO, and so is a `~/` path no configured prefix explains.
 //   - a path that still climbs out of the repo after resolution (`../other/x`) is the WHOLE REPO:
 //     it cannot be compared to anything inside, and widening is the safe direction.
-//   - a trailing `*` or `**` becomes the directory itself: `app/**` -> `app`.
+//   - a glob is cut back to the directory above its first wild segment: `app/**` -> `app`,
+//     `src/{a,b}.ts` -> `src`. `..` after a glob is the WHOLE REPO: nothing says where it lands.
+//     `[id]`, `(group)` and `@slot` are real directory names and are compared literally.
+//   - a declaration that is not one readable path (inner whitespace, a comma, a pipe, a quote, an
+//     invisible character) is the WHOLE REPO: it may be two paths.
+//   - a path that still opens with the repo's own name after the strip (`./web/x`, `web/web/x`) is the
+//     repo spelled from the workspace or a folder of that name, and is held as both.
 //   - `.` (or an empty scope) means WHOLE REPO and intersects everything.
 //
 // CONTAINMENT
@@ -23,6 +33,14 @@
 //   On a case-insensitive disk (macOS, Windows) `App/x` and `app/x` are ONE file, so the comparison
 //   folds case there by default; a caller may force either behaviour. The prefix and repo strips
 //   fold the same way, so `Web/x` in repo `web` is `x` on macOS and a folder named `Web` on Linux.
+//   Composed and decomposed accents are one name on every disk: macOS stores one file for both, and
+//   on the disks that keep two the cost of folding them is a wait.
+//
+// LINKS
+//   This module reads no disk, so it cannot see that one path is a link to another. The allocator adds
+//   where a declared path THROUGH a link really lands. A lane that declares the PARENT of a linked
+//   directory (`app`, with `app/shared` linked to `lib`) is NOT caught against a lane declaring `lib`:
+//   a lane that writes through a link has to declare where the link points.
 //
 // BUILT-IN EXCLUSIVE PATHS
 //   Lockfiles, package manifests, migration directories and the router's own ledger are global
@@ -35,6 +53,7 @@
 //   disjointness, widening never disjoins). Two of the rules below were found by it.
 
 import path from 'node:path';
+import { ROOT_KEY } from './root.mjs';
 
 export const WHOLE_REPO = '.';
 
@@ -53,15 +72,40 @@ export function setWorkspacePrefixes(list) {
   WORKSPACE_PREFIXES = (list ?? []).map((p) => (p.endsWith('/') ? p : `${p}/`));
 }
 
-const fold = (p, ci) => (ci ? String(p).toLowerCase() : String(p));
+const fold = (p, ci) => (ci ? String(p).toLowerCase() : String(p)).normalize('NFC');
+
+/**
+ * `\` as `/`. Only where a letter, a digit or the end of the path follows: before punctuation
+ * (`\[id\]`, `\_x`) it may as well be an escape, so it stays and UNCOMPARABLE cuts the path there.
+ */
+const slashed = (t) => t.replace(/\\+(?=[\p{L}\p{N}]|$)/gu, '/');
+
+/** Drop `dir` off the front of `t`, whole segments only; null when `t` is not at or under it. */
+function stripDir(t, dir, ci) {
+  const want = dir.replace(/\/+$/, '').split('/');
+  const have = t.split('/');
+  if (fold(have.slice(0, want.length).join('/'), ci) !== fold(want.join('/'), ci)) return null;
+  return have.slice(want.length).join('/');
+}
+
+// More than one path, or characters a reader cannot see. `{a, b}` is one glob, so braces come out
+// before this is asked.
+const UNREADABLE = /[\s,;|<>"\p{Cc}\p{Cf}]/u;
+// A segment that names more than itself (a glob), or carries something no file name should (a line
+// reference, a quote, a backslash that may be an escape). `[` is NOT here: `[id]` is a directory.
+const UNCOMPARABLE = /[*?{}\\:']|#L\d/;
+// A `..` step, also as one arm of a brace: `{a,../b}`.
+const CLIMBS = /(^|[/{,])\.\.(?=$|[/},])/;
 
 /**
  * @param {string} raw     one declared path, as a brief or ledger spells it
  * @param {string|null} [repo]  the repo the path belongs to; a leading repo name is stripped
- * @param {{caseInsensitive?:boolean}} [opts]  defaults to the running disk's behaviour. It decides
- *   whether `Web/x` in repo `web` is the repo (case-insensitive disk) or a folder named `Web`.
+ * @param {{caseInsensitive?:boolean, workspaceRoots?:string[]}} [opts]  `caseInsensitive` defaults to
+ *   the running disk's behaviour. It decides whether `Web/x` in repo `web` is the repo
+ *   (case-insensitive disk) or a folder named `Web`. `workspaceRoots` are the workspace's own
+ *   absolute paths, so `/abs/workspace/web/x` is `x` and not a folder named `abs`.
  */
-export function normalizePath(raw, repo, { caseInsensitive = CASE_INSENSITIVE_DISK } = {}) {
+export function normalizePath(raw, repo, { caseInsensitive = CASE_INSENSITIVE_DISK, workspaceRoots = [] } = {}) {
   let t = String(raw ?? '').trim();
   if (!t) return null;
   t = t.replace(/^`|`$/g, '').trim();
@@ -69,43 +113,59 @@ export function normalizePath(raw, repo, { caseInsensitive = CASE_INSENSITIVE_DI
   // `~/work//web/app`: collapsed after the prefix and repo strips, the doubled slash defeated both
   // and the path read as `web/app`, a folder that does not exist, disjoint from a lane declaring
   // `app`. Silent narrowing, the one thing this header forbids.
-  t = t.replace(/\/{2,}/g, '/');
+  t = slashed(t).replace(/\/{2,}/g, '/');
   // The prefix and repo strips fold case exactly as the comparison does. The same suite reached
   // `Web/app` in repo `web`: on a case-insensitive disk that IS `app`, and an exact strip left it
   // as `Web/app`, disjoint from `app`. On a case-sensitive disk `Web` is a real folder and the
   // strip stays exact.
   const ci = caseInsensitive;
-  for (const prefix of WORKSPACE_PREFIXES) if (fold(t, ci).startsWith(fold(prefix, ci))) t = t.slice(prefix.length);
-  if (repo) {
-    if (fold(t, ci) === fold(repo, ci)) return WHOLE_REPO;
-    if (fold(t, ci).startsWith(`${fold(repo, ci)}/`)) t = t.slice(repo.length + 1);
+  let fromRoot = null;
+  for (const prefix of [...WORKSPACE_PREFIXES, ...workspaceRoots.map((r) => slashed(r))]) fromRoot ??= stripDir(t, prefix, ci);
+  if (fromRoot !== null) t = fromRoot;
+  if (UNREADABLE.test(t.replace(/\{[^{}]*\}/g, ''))) return WHOLE_REPO;
+  if (t === '~' || t.startsWith('~/')) return WHOLE_REPO;
+  if (fromRoot !== null && repo && repo !== ROOT_KEY) {
+    // Read from the workspace root, so `./web/x` and `api/../web/x` are both this repo's `x`, and
+    // anything that does not start at this repo is outside it.
+    if (/(^|\/)\.\.?(\/|$)/.test(t) && !UNCOMPARABLE.test(t)) t = path.posix.normalize(t);
+    if (stripDir(t, repo, ci) === null) return WHOLE_REPO;
   }
+  if (repo) t = stripDir(t, repo, ci) ?? t;
   t = t.replace(/^\.\//, '').replace(/^\/+/, '');
-  t = t.replace(/\/(\*\*|\*)$/, '');
-  t = t.replace(/\/+$/, '');
-  if (t === '' || t === '.' || t === '*' || t === '**') return WHOLE_REPO;
+  // A glob cannot be compared exactly, and widening it to the directory above it is the SAFE
+  // direction: it over-reports overlap, so lanes serialize rather than collide. Narrowing would be
+  // the unsafe direction and is never done. This runs BEFORE `..` is resolved: `**` is any number
+  // of directories, and resolving `src/**/../x.ts` to `src/x.ts` dropped every deeper file.
+  const segs = t.split('/');
+  const wild = segs.findIndex((s) => UNCOMPARABLE.test(s));
+  if (wild >= 0) {
+    if (CLIMBS.test(segs.slice(wild).join('/'))) return WHOLE_REPO;
+    t = segs.slice(0, wild).join('/');
+  }
   // TRAVERSAL. Two lanes declaring `src/../lib/x.ts` and `lib/x.ts` will write the same file, and a
-  // textual comparison called them disjoint. Resolve `.` and `..` first. A path that still begins
-  // with `..` has left the repo; nothing inside can be proved disjoint from it, so it is the whole
+  // textual comparison called them disjoint. Resolve `.` and `..`. A path that still begins with
+  // `..` has left the repo; nothing inside can be proved disjoint from it, so it is the whole
   // repo — over-reporting, which costs a wait, never under-reporting, which costs somebody's work.
   t = path.posix.normalize(t).replace(/^\.\//, '').replace(/\/+$/, '');
-  if (t === '' || t === '.') return WHOLE_REPO;
-  if (t === '..' || t.startsWith('../')) return WHOLE_REPO;
-  if (t.includes('*'))
-    // A mid-path glob (`app/*/page.tsx`) cannot be compared exactly, and widening it to its parent
-    // directory is the SAFE direction: it over-reports overlap, so lanes serialize rather than
-    // collide. Narrowing would be the unsafe direction and is never done.
-    t = t.split('/').slice(0, t.split('/').findIndex((s) => s.includes('*'))).join('/') || WHOLE_REPO;
+  if (t === '' || t === '.' || t === '..' || t.startsWith('../')) return WHOLE_REPO;
   return t;
 }
 
+/** A declared list, canonical. One declaration gives two paths when the repo's own name leads it: see the header. */
 export function normalizeScope(list, repo, opts = {}) {
+  const ci = opts.caseInsensitive ?? CASE_INSENSITIVE_DISK;
   const out = [];
   for (const raw of list ?? []) {
     const n = normalizePath(raw, repo, opts);
     if (n === null) continue;
     if (n === WHOLE_REPO) return [WHOLE_REPO];
-    if (!out.includes(n)) out.push(n);
+    /** @type {string|null} */
+    let p = n;
+    while (p !== null) {
+      if (p === '') return [WHOLE_REPO];
+      if (!out.includes(p)) out.push(p);
+      p = repo ? stripDir(p, repo, ci) : null;
+    }
   }
   return out;
 }

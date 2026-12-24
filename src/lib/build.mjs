@@ -43,6 +43,8 @@ export const BUILD_TIMEOUT_MS = 15 * 60_000;
 export const BUILD_MAX_OUTPUT_BYTES = 64 * 1024;
 /** How long a build has to exit after SIGTERM before its process group gets SIGKILL. */
 export const BUILD_KILL_GRACE_MS = 2000;
+/** The longest delay a Node timer holds. Past it Node sets the timer to 1 ms, so a longer limit is no limit. */
+export const MAX_TIMER_MS = 2 ** 31 - 1;
 
 /**
  * The time limit from the environment, or the default with the reason a value was not used.
@@ -53,6 +55,8 @@ export function buildTimeoutFrom(env) {
   const raw = env?.PANDORAS_BUILD_TIMEOUT_MS;
   if (raw === undefined || String(raw).trim() === '') return { timeoutMs: BUILD_TIMEOUT_MS, note: null };
   const n = Number(String(raw).trim());
+  if (Number.isInteger(n) && n > MAX_TIMER_MS)
+    return { timeoutMs: BUILD_TIMEOUT_MS, note: `PANDORAS_BUILD_TIMEOUT_MS="${raw}" is longer than a Node timer can hold (${MAX_TIMER_MS} ms), so the default ${formatMs(BUILD_TIMEOUT_MS)} limit was used` };
   if (Number.isInteger(n) && n > 0) return { timeoutMs: n, note: null };
   return { timeoutMs: BUILD_TIMEOUT_MS, note: `PANDORAS_BUILD_TIMEOUT_MS="${raw}" is not a positive whole number of milliseconds, so the default ${formatMs(BUILD_TIMEOUT_MS)} limit was used` };
 }
@@ -84,7 +88,10 @@ const isExecutableFile = (p) => {
 //   * ONLY ABSOLUTE PATH ENTRIES ARE SEARCHED. A relative entry — `.`, an empty entry, `tools/bin` —
 //     resolves against the process's working directory, and the build's working directory IS the
 //     repository being built. A repository could then ship the executable its own gate runs.
-//   * NOTHING INSIDE THE CHECKOUT IS EVER CONSULTED. Not `node_modules/.bin`, not the checkout root.
+//   * NOTHING INSIDE THE CHECKOUT IS EVER USED. Not `node_modules/.bin`, not the checkout root, and
+//     not through an absolute PATH entry, a link that lands there or a link that leads out of it: npm and npx put the current
+//     tree's `node_modules/.bin` at the front of PATH, so the case is ordinary. A match inside the
+//     checkout is passed over and the lookup goes on to the next entry.
 //     The spawn is given the ABSOLUTE path this lookup returned, which also closes the Windows
 //     CreateProcess search order, where a bare name finds the application and current directories
 //     before PATH.
@@ -98,8 +105,23 @@ export const WINDOWS_SPAWNABLE_EXT = ['.exe', '.com'];
 export const WINDOWS_SHELL_ONLY_EXT = ['.cmd', '.bat', '.ps1'];
 
 /**
- * @typedef {{command:string|null, tried:string[], shellOnly:string|null, searched:number}} PathResolution
+ * @typedef {{command:string|null, tried:string[], shellOnly:string|null, searched:number, inside?:string|null}} PathResolution
+ *   `inside` is a match that was passed over because it sits inside the checkout.
  */
+
+/**
+ * Whether `file` is inside `dir`, or is reached through it. The file and every directory above it are
+ * each resolved, because a link inside the checkout is the repository's to point, wherever it leads.
+ */
+function isInside(file, dir) {
+  const real = (/** @type {string} */ p) => { try { return fs.realpathSync.native(p); } catch { return nodePath.resolve(p); } };
+  const home = real(dir);
+  for (let p = file; ; p = nodePath.dirname(p)) {
+    const rel = nodePath.relative(home, real(p));
+    if (rel !== '..' && !rel.startsWith(`..${nodePath.sep}`) && !nodePath.isAbsolute(rel)) return true;
+    if (nodePath.dirname(p) === p) return false;
+  }
+}
 
 /**
  * Find a bare command name on PATH. Reads the file system only to ask whether a candidate exists and
@@ -110,9 +132,10 @@ export const WINDOWS_SHELL_ONLY_EXT = ['.cmd', '.bat', '.ps1'];
  * @param {Record<string, string|undefined>} [o.env]    where PATH is read from
  * @param {string} [o.platform]                         process.platform, or another to plan for
  * @param {(p: string) => boolean} [o.exists]           whether a path is an existing executable file
+ * @param {string|null} [o.checkout]                    the repository being built; a match inside it is passed over
  * @returns {PathResolution}
  */
-export function resolveOnPath(name, { env = process.env, platform = process.platform, exists = isExecutableFile } = {}) {
+export function resolveOnPath(name, { env = process.env, platform = process.platform, exists = isExecutableFile, checkout = null } = {}) {
   const win = platform === 'win32';
   const P = win ? nodePath.win32 : nodePath.posix;
   const raw = env?.PATH ?? env?.Path ?? env?.path ?? '';
@@ -124,12 +147,16 @@ export function resolveOnPath(name, { env = process.env, platform = process.plat
   const tried = [];
   /** @type {string|null} */
   let shellOnly = null;
+  /** @type {string|null} */
+  let inside = null;
   const hasExt = win && /\.[a-z0-9]+$/i.test(name);
   for (const dir of dirs) {
     for (const ext of win && !hasExt ? WINDOWS_SPAWNABLE_EXT : ['']) {
       const candidate = P.join(dir, name + ext);
       tried.push(candidate);
-      if (exists(candidate)) return { command: candidate, tried, shellOnly: null, searched: dirs.length };
+      if (!exists(candidate)) continue;
+      if (checkout && isInside(candidate, checkout)) { inside ??= candidate; continue; }
+      return { command: candidate, tried, shellOnly: null, searched: dirs.length };
     }
     if (win && !hasExt && !shellOnly) {
       for (const ext of WINDOWS_SHELL_ONLY_EXT) {
@@ -138,7 +165,7 @@ export function resolveOnPath(name, { env = process.env, platform = process.plat
       }
     }
   }
-  return { command: null, tried, shellOnly, searched: dirs.length };
+  return { command: null, tried, shellOnly, searched: dirs.length, inside };
 }
 
 /**
@@ -185,11 +212,12 @@ export function resolveNpm({ env = process.env, execPath = process.execPath, pla
 }
 
 /**
- * What the build gate would run in this checkout, or why it runs nothing. Pure except for the npm
- * resolver, which only asks whether files exist and which a caller or test may replace.
+ * What the build gate would run in this checkout, or why it runs nothing. It starts nothing and writes
+ * nothing; it only asks whether files exist, and a caller or test may replace either resolver.
  *
  * A checkout with no `build` script has nothing to build: n/a, which is a pass and means nothing
- * was left unmeasured. A checkout with a build script and no node_modules cannot run it: skip. npm
+ * was left unmeasured. A checkout that is not on disk, or whose package.json does not parse, was not
+ * measured at all: skip. A checkout with a build script and no node_modules cannot run it: skip. npm
  * that resolves to nothing runnable without a shell: skip, with the paths tried. Otherwise the plan
  * names the command, the directory and the limits, and runBuild runs exactly that.
  *
@@ -204,29 +232,31 @@ export function resolveNpm({ env = process.env, execPath = process.execPath, pla
  *
  * @param {object} o
  * @param {string} o.checkout                  the lane's own checkout, where the build must run
- * @param {any} o.pkg                          the checkout's parsed package.json, or null when absent or unreadable
+ * @param {any} o.pkg                          the checkout's parsed package.json, or null when absent or unreadable; which of the two is asked of the disk
  * @param {boolean} [o.nodeModules]            whether the checkout has node_modules; omitted means not checked
  * @param {{command:string, args:string[], label:string}|null} [o.build]  the repo's declared build command, or null for npm
  * @param {Record<string, string|undefined>} [o.env]  where PANDORAS_BUILD_TIMEOUT_MS and npm_execpath are read from
  * @param {(o: {env: Record<string, string|undefined>}) => NpmResolution} [o.resolve]  the npm resolver; resolveNpm by default
- * @param {(name: string, o: {env: Record<string, string|undefined>}) => PathResolution} [o.lookup]  the PATH lookup; resolveOnPath by default
- * @returns {{verdict:'n/a'|'skip'|null, why:string, command:string|null, args:string[], label:string, npm:NpmResolution|null, cwd:string, timeoutMs:number, maxOutputBytes:number}}
+ * @param {(name: string, o: {env: Record<string, string|undefined>, checkout?: string}) => PathResolution} [o.lookup]  the PATH lookup; resolveOnPath by default
+ * @returns {{verdict:'n/a'|'skip'|null, why:string, command:string|null, args:string[], label:string, npm:NpmResolution|null, cwd:string, timeoutMs:number, limitNote:string|null, maxOutputBytes:number}}
  */
 export function buildPlan({ checkout, pkg, nodeModules, build = null, env = {}, resolve = resolveNpm, lookup = resolveOnPath }) {
   const limit = buildTimeoutFrom(env);
-  /** @type {{verdict:'n/a'|'skip'|null, why:string, command:string|null, args:string[], label:string, npm:NpmResolution|null, cwd:string, timeoutMs:number, maxOutputBytes:number}} */
-  const plan = { verdict: null, why: '', command: null, args: [], label: 'npm run build', npm: null, cwd: checkout, timeoutMs: limit.timeoutMs, maxOutputBytes: BUILD_MAX_OUTPUT_BYTES };
+  /** @type {{verdict:'n/a'|'skip'|null, why:string, command:string|null, args:string[], label:string, npm:NpmResolution|null, cwd:string, timeoutMs:number, limitNote:string|null, maxOutputBytes:number}} */
+  const plan = { verdict: null, why: '', command: null, args: [], label: 'npm run build', npm: null, cwd: checkout, timeoutMs: limit.timeoutMs, limitNote: limit.note, maxOutputBytes: BUILD_MAX_OUTPUT_BYTES };
 
   // THE LIMITS ARE THE DISPATCHER'S. Only `command`, `args` and `label` are read off the declaration,
   // one field at a time, so a policy file that grows a `timeoutMs` of its own reaches nothing here.
   if (build) {
     const label = build.label || [build.command, ...build.args].join(' ');
     const declared = { ...plan, label, npm: null };
-    const found = lookup(build.command, { env });
+    const found = lookup(build.command, { env, checkout });
     if (!found.command) {
       const batch = found.shellOnly
         ? ` The only match was ${found.shellOnly}, a batch file this Node cannot start without a shell, and a shell would reopen the argument re-parsing this gate exists to avoid.`
-        : '';
+        : found.inside
+          ? ` The only match was ${found.inside}, inside that checkout, so it was not used.`
+          : '';
       return { ...declared, verdict: 'skip', why: `SKIP: the declared build command \`${build.command}\` was not found on PATH (${found.searched} absolute PATH entr${found.searched === 1 ? 'y' : 'ies'} searched), so \`${label}\` never started in ${checkout}. A declared command is looked up on PATH only, never inside the repository being built.${batch} Nothing was measured, and a skip is not a pass.` };
     }
     return { ...declared, command: found.command, args: [...build.args], why: `${label} (${found.command}, declared in the policy file) in ${checkout}, limit ${formatMs(limit.timeoutMs)}, last ${plan.maxOutputBytes} bytes of output kept${limit.note ? `; ${limit.note}` : ''}` };
@@ -234,6 +264,14 @@ export function buildPlan({ checkout, pkg, nodeModules, build = null, env = {}, 
 
   const script = pkg && typeof pkg === 'object' ? pkg.scripts?.build : null;
   if (!script) {
+    // BROKEN IS NOT ABSENT. n/a is a pass, so it is only for a checkout that was looked at and has no
+    // build. `nodeModules` omitted means the caller did not look at the disk.
+    if (nodeModules !== undefined && !fs.existsSync(checkout)) {
+      return { ...plan, verdict: 'skip', why: `SKIP: ${checkout} does not exist, so whether it builds was not measured. Restore the lane's worktree and close again. A skip is not a pass.` };
+    }
+    if (!pkg && isFile(nodePath.join(checkout, 'package.json'))) {
+      return { ...plan, verdict: 'skip', why: `SKIP: ${checkout} has a package.json that could not be read as JSON (a merge conflict left in it is the usual cause), so whether it has a \`build\` script is unknown and nothing was built. A skip is not a pass.` };
+    }
     return { ...plan, verdict: 'n/a', why: `${checkout} has no \`build\` script, so there is no build to run. Recorded as N/A, not as a skip: nothing was left unmeasured.` };
   }
   if (nodeModules === false) {
@@ -308,7 +346,7 @@ export function treeKillCommand(pid, env = process.env, exists = isFile) {
  * kill runs first (SIGTERM to the group on POSIX, the tree kill on Windows), so a Ctrl-C does not
  * leave an orphaned build behind.
  *
- * @param {{verdict?:string|null, why?:string, command:string|null, args:string[], label?:string, cwd:string, timeoutMs?:number, maxOutputBytes?:number}} plan
+ * @param {{verdict?:string|null, why?:string, command:string|null, args:string[], label?:string, cwd:string, timeoutMs?:number, limitNote?:string|null, maxOutputBytes?:number}} plan
  * @param {{timeoutMs?:number, maxOutputBytes?:number, spawn?:typeof nodeSpawn, spawnSync?:typeof nodeSpawnSync, env?:Record<string, string|undefined>, killGraceMs?:number}} [opts]
  * @returns {Promise<{verdict:'yes'|'no'|'skip'|'n/a', why:string, exitCode:number|null, signal:string|null, durationMs:number, tail:string}>}
  */
@@ -402,7 +440,8 @@ export function runBuild(plan, opts = {}) {
     const graded = (exitCode, signal) => {
       const durationMs = Date.now() - started;
       const text = tail.text();
-      const dropped = tail.seen > maxOutputBytes ? ` (output ${tail.seen} bytes, last ${maxOutputBytes} kept)` : '';
+      const limitNote = plan.limitNote ? `; ${plan.limitNote}` : '';
+      const dropped = `${tail.seen > maxOutputBytes ? ` (output ${tail.seen} bytes, last ${maxOutputBytes} kept)` : ''}${limitNote}`;
       if (timedOut) {
         return { verdict: /** @type {'no'} */ ('no'), why: `\`${cmd}\` did not finish within its ${formatMs(timeoutMs)} limit, so ${killHow}. A build that never finished is not green.${dropped}`, exitCode, signal, durationMs, tail: text };
       }
@@ -410,7 +449,7 @@ export function runBuild(plan, opts = {}) {
         return { verdict: /** @type {'no'} */ ('no'), why: `\`${cmd}\` was killed by ${signal} after ${durationMs} ms. A build that never finished is not green.${dropped}`, exitCode, signal, durationMs, tail: text };
       }
       if (exitCode === 0) {
-        return { verdict: /** @type {'yes'} */ ('yes'), why: `${cmd} exited 0 in ${durationMs} ms`, exitCode, signal, durationMs, tail: text };
+        return { verdict: /** @type {'yes'} */ ('yes'), why: `${cmd} exited 0 in ${durationMs} ms${limitNote}`, exitCode, signal, durationMs, tail: text };
       }
       return { verdict: /** @type {'no'} */ ('no'), why: `\`${cmd}\` exited with code ${exitCode} after ${durationMs} ms.${dropped}`, exitCode, signal, durationMs, tail: text };
     };

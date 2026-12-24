@@ -125,4 +125,9 @@ function main() {
   process.exit(0);
 }
 
-main();
+try { main(); } catch (e) {
+  // A state file that cannot be read is named in the message; a stack would bury it.
+  if (e?.code !== 'LOCK_NO_STATE') throw e;
+  console.error(e.message);
+  process.exit(1);
+}

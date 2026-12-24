@@ -273,11 +273,19 @@
 
         <h3>merged</h3>
 
-        <p>Refuses a branch whose content isn't on main. It compares the blob of every path the branch
-        touched in three trees: the merge base, the branch, and <code>origin/main</code>. Not git
-        ancestry, because a squash merge copies a branch's changes onto main and throws the commit
-        fingerprints away, so <code>git branch --merged</code> says "not merged" about work that's fully
-        shipped. A lane with no branch, running in place on a target that isn't a git repository, records
+        <p>Refuses a branch whose content isn't on main. For every path the lane's own commits changed, it
+        finds the commit that brought the work to <code>origin/main</code>, in git's own record, and then
+        follows the places where the work stands through every later commit. Somebody else's later edit
+        elsewhere in the same file, or right beside the lane's, doesn't count against the lane, unless it
+        brings back lines the lane removed: when half of them are in the file again, wherever, the answer is
+        no. A squash merge that carries somebody else's edit right beside the lane's own change is a no too,
+        until the lane has pulled that edit from the branch that was squashed. A line
+        that merely looks like the lane's doesn't count for it. Not git ancestry, because a squash merge copies a
+        branch's changes onto main and throws the commit fingerprints away, so <code>git branch
+        --merged</code> says "not merged" about work that's fully shipped. A landing that was reverted
+        since, an edit an integration branch dropped or rewrote on the way, or work left uncommitted in the
+        lane's worktree, is not on main either. A path git can't settle is named in a <code>skip</code>. A
+        lane with no branch, running in place on a target that isn't a git repository, records
         <code>n/a</code>.</p>
 
         <h3>green</h3>
@@ -316,10 +324,12 @@
 
         <p>Refuses a branch that touched files outside the scope its lane declared at open. This is the
         other end of the allocator's promise: proving two scopes disjoint before dispatch is worth
-        nothing if a lane can then edit outside its declaration. Every path from the merge gate's own
-        diff is tested for containment in the declared scope, with a small allowlist for files a required
-        procedure regenerates. A lane that declared nothing records <code>n/a</code>, having already paid
-        for it by serializing against the whole repo.</p>
+        nothing if a lane can then edit outside its declaration. Every path the merge gate reads as the
+        lane's is tested for containment in the declared scope, with a small allowlist for files a
+        required procedure regenerates. When a lane was resumed, its newest pass is held to its own
+        declaration, and the earlier ones to what the passes declared between them. A lane
+        that declared nothing records <code>n/a</code>, having already paid for it by serializing against
+        the whole repo.</p>
 
         <h3>findings</h3>
 

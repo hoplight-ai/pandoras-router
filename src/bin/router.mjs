@@ -44,7 +44,7 @@ const MAP = {
 };
 
 const [cmd, ...rest] = process.argv.slice(2);
-if (!cmd || !MAP[cmd]) {
+if (!cmd || !Object.hasOwn(MAP, cmd)) {
   console.error(`usage: pandoras-router <${Object.keys(MAP).join('|')}> [args]`);
   process.exit(cmd ? 2 : 0);
 }

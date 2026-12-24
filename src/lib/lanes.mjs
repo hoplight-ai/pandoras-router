@@ -38,8 +38,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 // Imported, never restated: ORPHANED is STALE-CLAIM one layer up and the two must not drift.
-import { CLAIM_ACTIVE_HOURS } from './claims.mjs';
-import { withLock, writeStateFile } from './lock.mjs';
+import { CLAIM_ACTIVE_HOURS, cellText, typed } from './claims.mjs';
+import { withLock, readStateFile, writeStateFile } from './lock.mjs';
 
 export function lanesFile(root) {
   return path.join(root, '_handoffs', '_lanes', 'LANES.md');
@@ -63,12 +63,6 @@ const HEADER = `# LANES — append-only ledger of every lane this router opened 
 # lines parse unchanged and read as '-'.
 `;
 
-function ensure(root) {
-  const file = lanesFile(root);
-  if (!fs.existsSync(file)) writeStateFile(root, file, HEADER);
-  return file;
-}
-
 /**
  * Append one record. UNDER THE STATE LOCK, and atomically (CONC1, 2026-09-14).
  *
@@ -78,12 +72,15 @@ function ensure(root) {
  * one locked section, and the write is a temporary sibling renamed over the ledger, so no reader sees
  * a half-written file. Re-entrant: a caller already holding the lock (lane-open's compare-and-set,
  * the close's CLOSE-and-release) appends inside its own section.
+ *
+ * Every field goes through `cellText`, so a `|` or a line break inside one (a build error quoted in a
+ * CLOSE reason, say) cannot shift the columns after it or start a record of its own.
  */
 export function append(root, fields) {
   return withLock(root, () => {
-    const file = ensure(root);
-    const line = fields.map((f) => String(f ?? '')).join(' | ');
-    const before = fs.readFileSync(file, 'utf8');
+    const file = lanesFile(root);
+    const line = fields.map(cellText).join(' | ');
+    const before = readStateFile(file) ?? HEADER; // the first record starts the file
     writeStateFile(root, file, before.endsWith('\n') ? `${before}${line}\n` : `${before}\n${line}\n`);
     return line;
   });
@@ -100,12 +97,24 @@ export function append(root, fields) {
  *
  * `-` is already this file's convention for an inapplicable field, and no OPEN row has ever carried
  * it in the scope position — counted 2026-08-24, awk over every OPEN row.
+ *
+ * PATHS ARE SEPARATED BY SPACES, SO A SPACE INSIDE A PATH IS PERCENT-ENCODED, with `|` and `%`
+ * itself. `docs/Release Notes.md` used to come back as two paths, `docs/Release` and `Notes.md`,
+ * neither of which overlaps the real file, so a second lane declaring it was opened beside the first.
+ * A file named `-` is encoded too, or it would read as "writes nothing". A path with none of these
+ * in it is written exactly as before.
  */
 export const SCOPE_NONE = '-';
-export const encodeScope = (scope) => ((scope ?? ['.']).length ? (scope ?? ['.']).join(' ') : SCOPE_NONE);
+const encodePath = (p) => (p === SCOPE_NONE ? '%2D' : String(p).replace(/[%|\s]/g, (c) => encodeURIComponent(c)));
+// Exactly what encodePath writes and nothing else: `%`, `|`, every character `\s` matches, and a lone `-`.
+// A row written before the encoding can carry a bare `%` or a file really called `a%2Fb.ts`, and decoding
+// that one would record a different file from the one the lane is writing.
+const ENCODED = /%(?:25|7C|20|0[9A-D]|C2%A0|E1%9A%80|E2%80%(?:8[0-9A]|A[89F])|E2%81%9F|E3%80%80|EF%BB%BF)/g;
+const decodePath = (p) => (p === '%2D' ? SCOPE_NONE : p.replace(ENCODED, decodeURIComponent));
+export const encodeScope = (scope) => ((scope ?? ['.']).length ? (scope ?? ['.']).map(encodePath).join(' ') : SCOPE_NONE);
 export const decodeScope = (field) => {
   const parts = String(field ?? '').split(/\s+/).filter(Boolean);
-  return parts.length === 1 && parts[0] === SCOPE_NONE ? [] : parts;
+  return parts.length === 1 && parts[0] === SCOPE_NONE ? [] : parts.map(decodePath);
 };
 
 export function recordOpen(root, r) {
@@ -171,17 +180,18 @@ export function recordClose(root, r) {
 
 export function readLanes(root) {
   const file = lanesFile(root);
-  if (!fs.existsSync(file)) return [];
-  return parseLanes(fs.readFileSync(file, 'utf8'));
+  return parseLanes(readStateFile(file) ?? '');
 }
 
 export function parseLanes(text) {
   const byLane = new Map();
+  const earlier = new Map(); // lane -> its record from before the latest OPEN row
   for (const raw of text.split('\n')) {
     const line = raw.trim();
     if (!line || line.startsWith('#')) continue;
     const p = line.split('|').map((x) => x.trim());
     if (p[0] === 'OPEN' && p.length >= 10) {
+      earlier.set(p[1], byLane.get(p[1]));
       byLane.set(p[1], {
         lane: p[1], repo: p[2], branch: p[3], worktree: p[4], port: p[5], report: p[6],
         scope: decodeScope(p[7]), declaredNone: p[7].trim() === SCOPE_NONE, session: p[8], opened: p[9],
@@ -196,6 +206,8 @@ export function parseLanes(text) {
         // `landCount` (Router REVERT1, 2026-09-15) counts how many LAND records this lane has, so
         // `planRevert` can refuse "which one" rather than silently reversing the wrong merge.
         landCount: 0,
+        // `landed` is every one of them, oldest first, for the close: each is a landing the lane still owes.
+        landed: [],
         // `revert` (Router REVERT1, 2026-09-15) is filled by a REVERT record and is null until one
         // is written — the same honest-null convention as `land`.
         revert: null,
@@ -221,12 +233,13 @@ export function parseLanes(text) {
       // The permanent identity of a landing: the branch tip at the moment it was merged, and the ONE
       // merge commit that landed it. Gate 7 walks from `tip`; a revert is `git revert -m 1 <merge>`.
       // A LAND row for a lane with no OPEN row still parses, so a hand-merged lane can be recorded.
-      const rec = byLane.get(p[1]) ?? { lane: p[1], repo: p[2], branch: p[3], worktree: '?', port: '-', report: p[7] !== '-' ? p[7] : '?', scope: ['.'], session: '?', opened: '?', status: 'OPEN', merged: '-', green: '-', live: '-', renamed: '-', reportFree: '-', ownerWay: '-', closed: null, reason: '', land: null, landCount: 0, revert: null };
+      const rec = byLane.get(p[1]) ?? { lane: p[1], repo: p[2], branch: p[3], worktree: '?', port: '-', report: p[7] !== '-' ? p[7] : '?', scope: ['.'], session: '?', opened: '?', status: 'OPEN', merged: '-', green: '-', live: '-', renamed: '-', reportFree: '-', ownerWay: '-', closed: null, reason: '', land: null, landCount: 0, landed: [], revert: null };
       rec.land = { tip: p[4], merge: p[5], brief: p[6] !== '-' ? p[6] : null, report: p[7] !== '-' ? p[7] : null, at: p[8] };
       // `landCount` (Router REVERT1, 2026-09-15): every LAND line for this lane increments it, so a
       // lane landed twice is visible to `planRevert` as "more than one", never silently overwritten
       // by the later line the way `rec.land` itself is.
       rec.landCount = (rec.landCount ?? 0) + 1;
+      rec.landed = [...(rec.landed ?? []), { tip: p[4], merge: p[5] }];
       byLane.set(p[1], rec);
     } else if (p[0] === 'REVERT' && p.length >= 7) {
       // REVERT | lane | repo | merge | revert-commit | who | ISO   (Router REVERT1, 2026-09-15,
@@ -238,6 +251,18 @@ export function parseLanes(text) {
     } else if (p[0] === 'NOTE' && p.length >= 3) {
       const rec = byLane.get(p[1]);
       if (rec) rec.notes = [...(rec.notes ?? []), p[2]];
+      // A RESUME goes on with the branch the pass before it left, so that pass's work is this lane's too.
+      // The new OPEN row records main as it stands now, which may already hold that work: measured from
+      // there, a lane that landed in its first pass has changed nothing and can never close DONE.
+      const before = earlier.get(p[1]);
+      if (rec && before && p[2].startsWith('RESUME:') && before.repo === rec.repo && before.branch === rec.branch) {
+        const { base, land, landCount, landed, revert, scope, declaredNone } = before;
+        // What each earlier pass declared is kept beside the newest scope, never added to it: the allocator
+        // reads `scope`, and a pass that is over holds nothing. `landed` is how many LAND rows there were by
+        // then, which tells the close what the passes before this one put on main.
+        Object.assign(rec, { base, land, landCount, landed, revert, earlier: [...(before.earlier ?? []), { scope, declaredNone, landed: landed?.length ?? 0 }] });
+        earlier.delete(p[1]);
+      }
     } else if (p[0] === 'KIND' && p.length >= 3) {
       // Backfill for a CLOSE row written before the classifier existed. Folds onto the lane's
       // record the same way a CLOSE's own kind field would; a lane with no record yet (its CLOSE
@@ -391,7 +416,7 @@ export function orphanVerdict(lane, probe = {}) {
   return {
     why,
     headline: `ORPHANED, slot freed, work state UNKNOWN — ${why}`,
-    closeCmd: `pandoras-router close ${lane.lane}`,
+    closeCmd: `pandoras-router close ${typed(lane.lane)} --apply`,
   };
 }
 
@@ -437,7 +462,7 @@ export function reportedUnlandedVerdict(lane, probe = {}) {
   }
 
   const ageText = ageHours == null ? 'age unknown' : `filed ${ageHours.toFixed(1)}h ago`;
-  const landCmd = `pandoras-router land ${lane.lane}`;
+  const landCmd = `pandoras-router land ${typed(lane.lane)}`;
   const why = `its declared report ${lane.report} is on the bridge but its branch ${lane.branch} is not yet merged into main`;
 
   return {

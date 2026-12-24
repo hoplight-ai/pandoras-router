@@ -23,12 +23,17 @@ import { ROOT_KEY } from './root.mjs';
 // safe on every subcommand used here, and safe on writing subcommands too, because it suppresses
 // only the OPTIONAL lock, never one a real write needs.
 export function git(dir, args) {
+  return gitRaw(dir, args)?.trim() ?? null;
+}
+
+/** The same read with git's output untouched: a `-z` list of paths, where a leading space is a name. */
+export function gitRaw(dir, args) {
   try {
     return execFileSync('git', ['-C', dir, '--no-optional-locks', ...args], {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
       maxBuffer: 32 * 1024 * 1024,
-    }).trim();
+    });
   } catch {
     return null;
   }
@@ -267,7 +272,9 @@ export function dirtyCount(dir) {
 }
 
 export const headSha = (dir) => git(dir, ['rev-parse', 'HEAD']);
-export const branchOf = (dir) => git(dir, ['rev-parse', '--abbrev-ref', 'HEAD']);
+// Read off HEAD itself. `rev-parse --abbrev-ref` shortens the name only as far as it stays unambiguous, so
+// a tag called `main` made it say `heads/main`. A detached HEAD has no branch and still reads `HEAD`.
+export const branchOf = (dir) => git(dir, ['symbolic-ref', '-q', 'HEAD'])?.replace(/^refs\/heads\//, '') ?? git(dir, ['rev-parse', '--abbrev-ref', 'HEAD']);
 
 /**
  * Commits in a window, split by which paths they touched. Used by the floor-watch line: a count,

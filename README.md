@@ -95,9 +95,10 @@ adjudication threshold or one lane holds two claims on one repo), **open lanes**
 with no CLOSE beside it, oldest first, because age is the signal), **recent closes** (everything
 that finished in the last 48 hours, marked when the same lane closed twice, a sign its brief was
 never renamed and fired again), and **orphaned lanes** (an open lane whose worktree or branch is
-gone, whose report already landed, whose record outlived the active window with no CLOSE, or that
-holds no claim while still reading OPEN). An empty section prints one sentence saying so: a quiet
-board, not a proven-clean one. `board` reads CLAIMS.md, LANES.md, the bridge and, for each open
+gone, whose record outlived the active window with no CLOSE, or that holds no claim while still
+reading OPEN). A filed report doesn't make a lane an orphan: with its branch not yet on main, `alloc`
+lists it as REPORTED-UNLANDED beside the `land` command it's waiting for. An empty section prints one
+sentence saying so: a quiet board, not a proven-clean one. `board` reads CLAIMS.md, LANES.md, the bridge and, for each open
 lane, the filesystem and git; it writes nothing, the same as `alloc`.
 
 `land` puts a lane on main as one merge commit and writes a LAND record carrying the branch tip and
@@ -106,7 +107,8 @@ it finds the LAND record, reverses the merge with `git revert -m 1 <merge>`, and
 record. **It adds a commit; it never rewrites history.** It never force-pushes and never deletes a
 branch, because the lane's branch tip is still the record of what the lane wrote and reverting on
 main doesn't make it untrue. It doesn't push either: it stops after the local commit and prints the
-one line to run next, which is to push the lane's own branch and open a pull request.
+one line to run next, which pushes that commit to a `revert-<lane>` branch to open a pull request
+from. Until that lands, the lane's work is still on the remote's main.
 
 `node src/bin/router.mjs` with no arguments lists the subcommands: `board`, `alloc`, `open`,
 `close`, `land`, `revert`, `claim`, `apply`, `check`. `alloc` and `board` write no record, and
@@ -120,11 +122,14 @@ directory containment on whole path segments, never as a string prefix and never
 lanes may run in one repo only when their declared scopes have zero intersection. Undeclared never
 means probably fine: a brief with no line owns its whole repository and serializes, `Touches: none`
 means the lane writes no repo file and its close fails by name if it writes one, and a scope that
-can't be compared exactly widens to the parent directory rather than narrowing, because widening
-costs a wait and narrowing costs somebody's work. 42 paths are exclusive in every repo with no
-configuration: the common lockfiles and package manifests across Node, Rust, Go, Python, Ruby, PHP,
-the JVM, Swift, Dart and Elixir, the usual migrations directories and schema files, and the router's
-own state directory. A repo can add more but can't remove a built-in one.
+can't be compared exactly widens to the parent directory, or to the whole repository when it can't
+be read as one path at all, rather than narrowing, because widening costs a wait and narrowing costs
+somebody's work. The workspace root is the exception to the undeclared rule: a root lane with no
+`**Touches:**` line holds the root's own files but runs beside every repo, so declare the repo paths a
+root lane writes. 42 paths are exclusive in every repo with no configuration: the common lockfiles
+and package manifests across Node, Rust, Go, Python, Ruby, PHP, the JVM, Swift, Dart and Elixir, the
+usual migrations directories and schema files, and the router's own state directory. A repo can add
+more but can't remove a built-in one.
 
 **Verification, after.** An agent says it finished; `close` finds out. The shipped driver measures
 seven gates (`merged`, `green`, `live`, `renamed`, `in-scope`, `findings`, `no-side-files`) and
@@ -132,7 +137,9 @@ DONE requires all of them, so anything else is PARTIAL with the failing gates na
 own STATUS word is an eighth input that can only lower the grade. Three things stop a close outright
 and write nothing: no STATUS word, DONE with no `Evidence:` line, and DONE beside a skipped or
 deferred step that no `overruled:` line answers. `close` measures and prints; `close --apply` also
-renames the brief, appends the CLOSE record and releases the claim. `live` is the gate none of the
+renames the brief, appends the CLOSE record and releases the claim. The grade is the one measured
+before that rename, so a brief still wearing its live name closes PARTIAL on `renamed`; give it its
+`consumed-` prefix first if you want DONE. `live` is the gate none of the
 tools in [docs/PRIOR-ART.md](docs/PRIOR-ART.md) runs: it sends a GET and grades what came back, in
 the one form the repo's `verify` column names: a commit echo in a JSON field or a response header
 (neither can pass on stale bytes), a served string (best-effort, and its verdict says so), an npm
@@ -162,7 +169,8 @@ Read further: [Design notes](docs/DESIGN-NOTES.md), [Threat model](docs/THREAT-M
 [Gate matrix](docs/gates.json), [How the liveness gate reads a response](docs/LIVENESS.md),
 [which modules track the private tree this was extracted from and which are forked on
 purpose](docs/adr/0001-shared-and-forked-modules.md), where `npm run shared:check` compares the four
-meant to match and names any that differ (it reports, it never copies), and
+meant to match and names any that differ (it reports, it never copies, and it says it skipped unless
+`PANDORAS_SIBLING_LIB` names the other copy), and
 [Prior art](docs/PRIOR-ART.md).
 
 ## Prior art
@@ -219,9 +227,11 @@ from.
 
 So run it out of the clone. `node src/bin/router.mjs <subcommand>` works with nothing installed at
 all, and is how every example in this README is run. The package does declare a `pandoras-router`
-binary pointing at that file, so `npm link` inside the clone, or an install straight from the git
-URL, puts that name on your path. Both take the code from this repository, not from the registry.
-When a release is cut, this section will say so and name the version.
+binary pointing at that file, so `npm link` inside the clone, or a global install straight from the
+git URL (`npm install -g git+https://github.com/hoplight-ai/pandoras-router.git`), puts that name on
+your path. Both take the code from this repository, not from the registry. The next steps the tool
+prints use that name; without it on your path, type `node src/bin/router.mjs` in its place. When a
+release is cut, this section will say so and name the version.
 
 Every driver resolves the workspace root, the directory holding `_handoffs/` and your repos, from
 `$PANDORAS_ROOT`, falling back to the current directory. The package's own install location is never
@@ -252,7 +262,7 @@ Three more things are configuration rather than code, and each ships empty or ne
 | what | where | default |
 |---|---|---|
 | the workspace root's key in the repos table | `root` (see `src/lib/root.mjs`) | `root` |
-| the spellings a brief may use for the root, and the prefix stripped from quoted paths | `setRootAliases()` in `briefs.mjs`, `setWorkspacePrefixes()` in `scope.mjs` | none |
+| the spellings a brief may use for the root, and the prefix stripped from quoted paths | `setRootAliases()` in `briefs.mjs`, `setWorkspacePrefixes()` in `scope.mjs` | none, except the workspace's own absolute path, which is always read |
 | the model names a brief's `Model:` line may use | an optional `models` table in `POLICY.md`, columns `name` and `id` | empty, so every model line reads as unrecognised until you declare one |
 
 ## What this touches on your machine
@@ -288,8 +298,9 @@ surprise on the day it matters.
   sandbox: don't close a branch you wouldn't build. A green build only counts on a fresh base: a
   branch missing commits that landed on main, other than its own landing merge, records `no` with
   those commits named and the build isn't run. A checkout with no `build` script records `n/a`; one
-  with no `node_modules`, an npm that can't be found by those three routes (the skip names each path
-  tried), or a close run with `--no-build`, records `skip`, which is not a pass.
+  that is gone from disk, whose `package.json` doesn't parse or is missing while the branch still
+  tracks one, or with no `node_modules`, an npm that can't be found by those three routes (the skip
+  names each path tried), or a close run with `--no-build`, records `skip`, which is not a pass.
 - **A repo that npm can't build names its own build command in the policy's `build` column**, and
   the close runs that instead: `pnpm build`, `bun run build`, `cargo build --release`,
   `go build ./...`, `make build`. The value is an argument array, never a command line: the command
@@ -305,11 +316,14 @@ surprise on the day it matters.
 - **The two command guards in `hooks/`, `guard-irreversible.mjs` and `guard-report-overwrite.mjs`,
   are Node pattern matchers.** They use Node built-ins only: no bash, no Python. The
   irreversible-action guard refuses what it can see on the command line or in the SQL string: every
-  spelling of force-push, branch deletion, worktree removal and history rewrite, `git clean -f`,
-  `rm` with a recursive and a force flag, schema and unbounded row changes, and a git alias defined
-  on the same line. A command hidden in a script file, a `sh -c "$(cat x)"`, or SQL sent through a
-  file or a stored procedure walks past it. Both guards fail closed on input they can't read as a
-  JSON object.
+  spelling of force-push, branch deletion, worktree removal and history rewrite (`reset --hard`, a
+  rebase, `filter-branch`, `filter-repo`, a reflog expiry), `git clean -f`, `rm` with a recursive
+  and a force flag, schema and unbounded row changes, and a git alias defined on the same line.
+  **`git pull --rebase` is refused too**, because it's a rebase: use `git pull --no-rebase` or
+  `git pull --ff-only`. `git commit --amend` isn't on that list: it's routine until the commit is
+  pushed, and publishing it after that takes a force-push. A command hidden in a script file, a
+  `sh -c "$(cat x)"`, or SQL sent through a file or a stored procedure walks past it. Both guards
+  fail closed on input they can't read as a JSON object.
 - **The unlock phrase has no default.** It's a human-confirmation protocol, not a secret: the way a
   person, not an agent, says yes to one action no commit can undo. Set `PANDORAS_UNLOCK_PHRASE` to a
   phrase of your own; unset or blank, nothing unlocks the guard in that session and every gated

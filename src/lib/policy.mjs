@@ -7,9 +7,10 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { readTable } from './md-table.mjs';
+import { hasTable, readTable } from './md-table.mjs';
 import { setModels } from './briefs.mjs';
 import { parseVerifyHeader } from './liveness.mjs';
+import { MAX_TIMER_MS } from './build.mjs';
 
 export function policyFile(root) {
   return path.join(root, '_handoffs', '_lanes', 'POLICY.md');
@@ -52,7 +53,7 @@ export function loadPolicy(root) {
 
   // SEATS (optional). Absent means "any seat name is allowed"; present means the dispatch column is
   // validated against exactly these names.
-  if (/<!--\s*table:\s*seats\s*-->/i.test(text)) {
+  if (hasTable(text, 'seats')) {
     setSeats(readTable(text, 'seats').map((s) => s.seat));
   } else {
     setSeats([]);
@@ -60,7 +61,11 @@ export function loadPolicy(root) {
 
   const repos = new Map();
   for (const r of readTable(text, 'repos')) {
-    if (!r.repo) continue;
+    if (!r.repo) {
+      // A wholly blank row is spacing. A row with values and no name is a repo nobody can route to.
+      if (!Object.entries(r).some(([k, v]) => k !== '__line' && v)) continue;
+      throw new Error(`policy: the repos table has a row with no repo name (tier "${r.tier}", dispatch "${r.dispatch}", url "${printableUrl(r.url)}")`);
+    }
     if (repos.has(r.repo)) throw new Error(`policy: repo "${r.repo}" appears twice in the repos table`);
     if (!DEPLOY.has(r.deploy)) throw new Error(`policy: repo "${r.repo}" has deploy "${r.deploy}"; must be one of ${[...DEPLOY].join(', ')}`);
     const writers = Number(r.writers);
@@ -89,15 +94,19 @@ export function loadPolicy(root) {
     // be wrong, and the line that reads it is the cheap place to say so. `-` still means the repo
     // declares no url at all.
     const url = String(r.url ?? '').trim();
-    if (url !== '-' && !/^https?:\/\//i.test(url))
-      throw new Error(`policy: repo "${r.repo}" has url "${url}"; must be an absolute http(s) URL`);
+    if (url !== '-') checkUrl(url, `repo "${r.repo}"`);
+
+    if (r.port === undefined) throw new Error('policy: the repos table has no "port" column; add it, with `-` for a repo that has no dev server');
+    const port = r.port === '-' ? null : Number(r.port);
+    if (port !== null && (!Number.isInteger(port) || port < 1 || port > 65535))
+      throw new Error(`policy: repo "${r.repo}" has port "${r.port}"; must be a whole number from 1 to 65535, or - for no dev server`);
 
     repos.set(r.repo, {
       repo: r.repo,
       tier,
       writers,
       dispatch: r.dispatch,
-      port: r.port === '-' ? null : Number(r.port),
+      port,
       deploy: r.deploy,
       verify: parseVerify(r.repo, r.verify),
       // OPTIONAL, and absent means the npm path exactly as before. See parseBuild below.
@@ -119,7 +128,7 @@ export function loadPolicy(root) {
   //
   // `self` = served verbatim at its own path under the site root. `none` = not served, and renders
   // into no page. Nothing else parses, because a third value would be a guess about a surface.
-  if (/<!--\s*table:\s*surfaces\s*-->/i.test(text)) {
+  if (hasTable(text, 'surfaces')) {
     for (const s of readTable(text, 'surfaces')) {
       const rec = repos.get(s.repo);
       if (!rec) throw new Error(`policy: surfaces table names "${s.repo}", which is not in the repos table`);
@@ -135,18 +144,21 @@ export function loadPolicy(root) {
   //
   //   repo     the repo this row configures (one row per repo)
   //   url      absolute http(s) URL to GET
-  //   expect   a string that must appear in the response body, or `-` for "200 is enough"
+  //   expect   a string that must appear in the response body, or `-` for "200 is enough". A blank
+  //            is refused, the same as a blank build: a short row or a misspelled column reads as
+  //            blank, and passing any page that answers 200 has to be somebody's decision
   //   auth     `-` | `basic:<ENV_VAR>` | `cookie:<ENV_VAR>` | `header:<Name>:<ENV_VAR>`
   //            the value is read from that environment variable at probe time, never from the table
   //   timeout  milliseconds, or `-` for the default
   //
   // A repo with no row here is UNCONFIGURED, and the gate SKIPS it and says so. A skip is not a
   // pass, and the gate prints the difference.
-  if (/<!--\s*table:\s*liveness\s*-->/i.test(text)) {
+  if (hasTable(text, 'liveness')) {
     for (const l of readTable(text, 'liveness')) {
       const rec = repos.get(l.repo);
       if (!rec) throw new Error(`policy: liveness table names "${l.repo}", which is not in the repos table`);
       if (rec.liveness) throw new Error(`policy: repo "${l.repo}" appears twice in the liveness table`);
+      if (!l.expect) throw new Error(`policy: liveness row for "${l.repo}" has no expect value; name the string the page must carry, or write \`-\` for "a 200 is enough"`);
       rec.liveness = parseLiveness(l.repo, l);
     }
   }
@@ -155,26 +167,34 @@ export function loadPolicy(root) {
   // allocator widens its scope for comparison, so the existing intersection logic serializes it
   // both ways. The table is OPTIONAL (absence means no repo has exclusive paths), but a marker that
   // is present with a broken table is still an error — silence and malformation are not the same.
-  if (/<!--\s*table:\s*exclusive\s*-->/i.test(text)) {
+  if (hasTable(text, 'exclusive')) {
     for (const e of readTable(text, 'exclusive')) {
       const rec = repos.get(e.repo);
       if (!rec) throw new Error(`policy: exclusive table names "${e.repo}", which is not in the repos table`);
       if (!e.path) throw new Error(`policy: exclusive table has a row for "${e.repo}" with no path`);
+      // Two paths in one cell would be read as one path that matches nothing, and neither would be held.
+      // A space alone does not make two: `docs/Meeting notes.md` is one file. Two words that each have
+      // a slash, or that each end in a file extension, are read as two paths, and one path that really is
+      // spelled that way is held by naming the folder above it.
+      const words = e.path.split(/\s+/);
+      if (/[`,;<]/.test(e.path) || [/\//, /\.[a-z]\w*$/i].some((like) => words.filter((w) => like.test(w)).length > 1))
+        throw new Error(`policy: exclusive table has a row for "${e.repo}" with path "${e.path}"; write one path per row (if this is one path with a space in it, name the folder above it)`);
       rec.exclusive.push(e.path);
     }
   }
 
   // TRAPS (optional). Free-text warnings printed on the lane card for a repo.
-  if (/<!--\s*table:\s*traps\s*-->/i.test(text)) {
+  if (hasTable(text, 'traps')) {
     for (const t of readTable(text, 'traps')) {
       const rec = repos.get(t.repo);
       if (!rec) throw new Error(`policy: traps table names "${t.repo}", which is not in the repos table`);
+      if (!t.trap) throw new Error(`policy: traps table has a row for "${t.repo}" with no trap`);
       rec.traps.push(t.trap);
     }
   }
 
   // OWNERSHIP (optional). Overrides the dispatch column for a repo temporarily lent to another seat.
-  if (/<!--\s*table:\s*ownership\s*-->/i.test(text)) {
+  if (hasTable(text, 'ownership')) {
     for (const o of readTable(text, 'ownership')) {
       const rec = repos.get(o.repo);
       if (!rec) throw new Error(`policy: ownership table names "${o.repo}", which is not in the repos table`);
@@ -190,7 +210,7 @@ export function loadPolicy(root) {
   // name down here. A repo present gets exactly the named keys; see copyEnvFile in
   // bin/lane-open.mjs for the disk half and what happens to a listed key the source file lacks.
   // `keys` is a space-separated list read straight off the row.
-  if (/<!--\s*table:\s*env\s*-->/i.test(text)) {
+  if (hasTable(text, 'env')) {
     for (const e of readTable(text, 'env')) {
       const rec = repos.get(e.repo);
       if (!rec) throw new Error(`policy: env table names "${e.repo}", which is not in the repos table`);
@@ -215,7 +235,7 @@ export function loadPolicy(root) {
  */
 export function parseModels(text) {
   const out = new Map();
-  if (!/<!--\s*table:\s*models\s*-->/i.test(String(text ?? ''))) return out;
+  if (!hasTable(String(text ?? ''), 'models')) return out;
   for (const m of readTable(text, 'models')) {
     const name = String(m.name ?? '').trim().toLowerCase();
     const id = String(m.id ?? '').trim();
@@ -226,6 +246,23 @@ export function parseModels(text) {
   return out;
 }
 
+/** A url safe to print: a username and password never reach a message, whether or not it has a scheme. */
+const printableUrl = (url) => String(url ?? '').replace(/^([a-z][a-z0-9+.-]*:\/\/)?.*@/is, '$1<credentials>@');
+
+/**
+ * A url the router will GET or print. Refused: anything that is not absolute http(s) with a host, and
+ * one carrying a username or password. The probe could never send that one (fetch refuses it), and a
+ * card, a verdict and an error message all print the url.
+ */
+function checkUrl(url, who) {
+  let parsed = null;
+  try { parsed = new URL(url); } catch { /* reported below */ }
+  if (!/^https?:\/\//i.test(url) || !parsed)
+    throw new Error(`policy: ${who} has url "${printableUrl(url)}"; must be an absolute http(s) URL`);
+  if (parsed.username || parsed.password)
+    throw new Error(`policy: ${who} has a url carrying a username or password (host ${parsed.host}). A credential is named, never written here: use the liveness table's auth column`);
+}
+
 const AUTH_FORMS = 'one of "-", "basic:<ENV_VAR>", "cookie:<ENV_VAR>", "header:<Name>:<ENV_VAR>"';
 
 /**
@@ -234,8 +271,7 @@ const AUTH_FORMS = 'one of "-", "basic:<ENV_VAR>", "cookie:<ENV_VAR>", "header:<
  */
 export function parseLiveness(repo, row) {
   const url = String(row.url ?? '').trim();
-  if (!/^https?:\/\//i.test(url))
-    throw new Error(`policy: liveness row for "${repo}" has url "${url}"; must be an absolute http(s) URL`);
+  checkUrl(url, `liveness row for "${repo}"`);
 
   const expectRaw = String(row.expect ?? '').trim();
   const expect = expectRaw === '' || expectRaw === '-' ? null : expectRaw;
@@ -244,8 +280,9 @@ export function parseLiveness(repo, row) {
   let timeoutMs = 10000;
   if (timeoutRaw && timeoutRaw !== '-') {
     timeoutMs = Number(timeoutRaw);
-    if (!Number.isInteger(timeoutMs) || timeoutMs < 1)
-      throw new Error(`policy: liveness row for "${repo}" has timeout "${timeoutRaw}"; must be a positive integer of milliseconds`);
+    // The upper bound is Node's: a longer timer fires after 1 ms, and every probe would "time out".
+    if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > MAX_TIMER_MS)
+      throw new Error(`policy: liveness row for "${repo}" has timeout "${timeoutRaw}"; must be a positive integer of milliseconds, at most ${MAX_TIMER_MS}`);
   }
 
   const authRaw = String(row.auth ?? '').trim();

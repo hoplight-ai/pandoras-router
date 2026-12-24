@@ -10,6 +10,7 @@
 // problems, non-zero when there are any — so `pandoras-router check && pandoras-router alloc` is a
 // safe chain.
 
+import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { checkWorkspace } from '../lib/check.mjs';
@@ -48,6 +49,9 @@ function main() {
   process.exit(result.problems.length ? 1 : 0);
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+// Both sides with links resolved: Node resolves them in import.meta.url and not in argv[1], so
+// started through a linked directory this compared unequal, and check printed nothing and exited 0.
+const real = (p) => { try { return fs.realpathSync.native(p); } catch { return path.resolve(p); } };
+if (process.argv[1] && real(process.argv[1]) === real(fileURLToPath(import.meta.url))) {
   main();
 }

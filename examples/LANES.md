@@ -14,6 +14,9 @@
 #         | owner-way | in-scope | roadmap | kind | findings | side-files
 #   NOTE  | lane | text | ISO
 #   KIND  | lane | scope|clerical | note | ISO
+#   REVERT | lane | repo | merge | revert-commit | who | ISO
+#
+# `scope` is the declared paths with a space between them, so a space inside a path is written %20.
 #
 # Every gate value is `yes` | `no` | `skip` | `n/a` | `exempt`.
 #

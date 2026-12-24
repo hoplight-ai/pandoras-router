@@ -1640,16 +1640,19 @@ const inFiles = (files, fn) => withLane((w) => {
     merge: (from = BRANCH) => g(w.repo, ['merge', '-q', '--no-ff', '--no-edit', from]),
     squash: () => { g(w.repo, ['merge', '-q', '--squash', BRANCH]); return commit(w.repo, `squashed, ${++n}`); },
     pull: (...how) => g(w.tree, [...(how.length ? how : ['merge', '-q', '--no-edit']), 'main']),
+    /** Main brought in, and main's side taken where the two meet. */
+    take: () => { try { step.pull(); } catch { g(w.tree, ['checkout', '--theirs', '.']); commit(w.tree, "Merge branch 'main'"); } },
     /** Never onto the commit's own parent: that gives the very same commit, when it takes less than a second. */
     pick: (...revs) => { g(w.repo, ['commit', '-q', '--allow-empty', '-m', 'a neighbour']); g(w.repo, ['cherry-pick', ...revs]); },
     revert: (dir, ...rev) => g(dir, ['revert', '--no-edit', ...(rev.length ? rev : ['HEAD'])]),
-    /** What the merged gate says: '' for yes, otherwise the files it names. */
-    asks(want, why) {
-      const r = w.close();
+    /** The merged gate says yes, or no with these files named. */
+    asks(want, why, env = {}) {
+      const r = w.close([LANE], env);
       const { value, note } = r.gate('merged');
       assert.equal(value, want.length ? 'no' : 'yes', `${why}: ${note}`);
       for (const rel of want) assert.ok(note.includes(rel), `${why}: ${rel} is not named: ${note}`);
       if (want.length) notDone(r, why); else assert.equal(r.status, 'DONE', `${why}: ${r.stdout}`);
+      return note;
     },
   };
   fn(step, w);
@@ -1680,13 +1683,193 @@ T('RED-PROOF merged: a line the lane took out is not gone from main because a ne
 T('RED-PROOF merged: a landed line is still there when a neighbour writes the line it replaced somewhere else', () => {
   const files = { 'app/flags.json': flags(false, true, true, true), 'app/log.js': logs(1, 0, 0, 0) };
   const lane = { 'app/flags.json': flags(true, true, true, true), 'app/log.js': logs(0, 0, 0, 0) };
-  for (const how of ['merge', 'squash']) inFiles(files, (o) => {
+  for (const how of ['merge', 'squash']) inFiles(files, (o, w) => {
     o.lane(lane);
     o[how]();
     o.main({ 'app/flags.json': flags(true, true, false, true), 'app/log.js': logs(0, 0, 1, 0) });
-    o.asks([], how);
+    // A changed line has the lane's own in its place. Of one it took out, all there is to tell is whether the file has it.
+    assert.doesNotMatch(o.asks(['app/log.js'], how), /flags/, how);
     o.main({ 'app/flags.json': flags(false, true, false, true), 'app/log.js': logs(1, 0, 1, 0) });
-    o.asks(Object.keys(files), `${how}, and then the old lines came back where they stood`);
+    const note = o.asks(Object.keys(files), `${how}, and then the old lines came back where they stood`);
+    assert.match(note, /1 path\(s\) MOVED on main [^.]*app\/flags\.json\. 1 path\(s\) on main have a line in them again that the lane removed: app\/log\.js/);
+    g(w.repo, ['rm', '-q', 'app/log.js']);
+    commit(w.repo, 'a neighbour');
+    assert.doesNotMatch(o.asks(['app/log.js'], 'and then the file went'), /in them again/);
+  });
+});
+
+T('RED-PROOF merged: what the lane took out is back when the file holds it again, wherever, and not because of a line like it', () => {
+  const allow = (...names) => ({ 'app/allow.json': `[\n${names.map((n) => `  "${n}",\n`).join('')}  "end"\n]\n` });
+  const rules = (...all) => ({ 'app/site.css': all.map(([name, ...body]) => `.${name} {\n${body.map((l) => `  ${l};\n`).join('')}}\n`).join('') });
+  const [a, old, b] = [['a', 'color: red'], ['old', 'display: flex', 'margin: 0', 'order: 1'], ['b', 'color: blue']];
+  const base = { ...allow('ls', 'rm -rf', 'sudo', 'cat', 'pwd', 'node'), ...rules(a, old, b) };
+  const less = { ...allow('ls', 'cat', 'pwd', 'node'), ...rules(a, b) };
+  /** @type {Array<[string, string[], (o: any) => void]>} */
+  const flows = [
+    ['one of two, further down', ['app/allow.json'], (o) => o.main(allow('ls', 'cat', 'pwd', 'sudo', 'node'))],
+    ['one of two, further down, and out again', [], (o) => { o.main(allow('ls', 'cat', 'pwd', 'sudo', 'node')); o.main(allow('ls', 'cat', 'pwd', 'node')); }],
+    ['a rule, at the end', ['app/site.css'], (o) => o.main(rules(a, b, old))],
+    ['a rule, line by line', ['app/site.css'], (o) => { o.main(rules(a, ['b', 'color: blue', 'margin: 0'])); o.asks([], 'a line of it'); o.main(rules(a, ['b', 'color: blue', 'margin: 0', 'order: 1'])); }],
+    ['another rule, with a line of the old one', [], (o) => o.main(rules(a, ['new', 'display: flex', 'gap: 1px'], b))],
+    ['a line of the old one in the next', [], (o) => o.main(rules(a, ['b', 'display: flex', 'color: blue']))],
+  ];
+  for (const [why, want, flow] of flows) inFiles(base, (o, w) => {
+    o.lane(less);
+    o.squash();
+    flow(o);
+    const note = o.asks(want, why);
+    if (want.length) assert.match(note, /1 path\(s\) on main have a line in them again that the lane removed/, 'and it says so');
+    o.take();
+    o.asks(want, `${why}, and pulled`);
+    if (!want.length) return;
+    for (const rel of Object.keys(base)) o.lane({ [rel]: `${fs.readFileSync(path.join(w.tree, rel), 'utf8')}more\n` });
+    o.squash();
+    o.asks(want, `${why}, and the next work landed`);
+  });
+  for (const pull of [true, false]) inFiles(base, (o) => {
+    o.lane(less);
+    o.main(allow('ls', 'rm -rf', 'sudo', 'cat', 'pwd', 'sudo', 'node'));
+    if (pull) o.take();
+    o.merge();
+    o.asks([], 'a neighbour had written it there before the lane landed');
+    o.main(allow('ls', 'cat', 'pwd', 'sudo', 'node', 'rm -rf'));
+    o.asks(['app/allow.json'], 'and the other one after');
+  });
+});
+
+T('RED-PROOF merged: a squash that carries somebody else\'s edit of the file too landed the lane\'s work, if it holds all of it', () => {
+  const FILE = 'app/word.txt';
+  const word = (letters) => ({ [FILE]: `${[...letters].join('\n')}\n` });
+  /** What the file is at OPEN, what the lane makes of it, what one commit on main then leaves, and whether that landed it. */
+  const flows = [
+    ['a suggestion on another line', 'abcdefgh', 'abXdefgh', 'abXdefSh', true],
+    ['a line beside the lane\'s', 'abcdefgh', 'abXdefgh', 'abXSdefgh', true],
+    ['the lane\'s own line written over', 'abcdefgh', 'abXdefgh', 'abSdefgh', false],
+    ['a neighbour\'s edit alone', 'abcdefgh', 'abXdefgh', 'abcdefSh', false],
+    ['one of two changes left out', 'abcdefgh', 'aXcdefYh', 'aXcdefgS', false],
+    ['a deletion', 'abcdefgh', 'abdefgh', 'abdefSh', true],
+    ['a deletion left out', 'abcdefgh', 'abdefgh', 'abcdefSh', false],
+    ['one of two equal lines', 'abcdefch', 'abdefch', 'abdeSch', true],
+    ['one of two equal lines left out', 'abcdefch', 'abdefch', 'abcdeSch', false],
+    ['one of two equal lines, and somebody writes there', 'abcdefch', 'abdefch', 'abcSTdefch', false],
+    ['a deletion, and the line written elsewhere', 'abcdefgh', 'abdefgh', 'abdefghc', false],
+    ['the same line in another place', 'faafbaaf', 'fXaafbaaf', 'faafbaafSX', false],
+  ];
+  for (const [why, base, lane, main, landed] of flows) inFiles(word(base), (o, w) => {
+    o.lane(word(lane));
+    o.main(word(main));
+    const note = o.asks(landed ? [] : [FILE], why);
+    if (!landed) return assert.match(note, /NOT on main/, `${why}: it never came`);
+    o.take();
+    o.asks([], `${why}, and pulled`);
+    o.revert(w.repo);
+    o.asks([FILE], `${why}, reverted`);
+  });
+  inFiles(word('abcdefgh'), (o) => {
+    o.lane(word('abXdefgh'));
+    o.main(word('abSdefgh'));
+    o.main(word('abXdefgh'));
+    o.asks([], 'a conflict settled for the lane');
+  });
+  inFiles(word('abcdefgh'), (o, w) => {
+    o.lane(word('abXdefgh'));
+    g(w.repo, ['checkout', '-q', '-b', 'next']);
+    o.main(word('abcdefgS'));
+    o.merge();
+    g(w.repo, ['checkout', '-q', 'main']);
+    g(w.repo, ['merge', '-q', '--squash', 'next']);
+    commit(w.repo, 'a release');
+    o.asks([], 'an integration branch, squashed');
+    o.pull();
+    o.lane({ 'app/two.txt': 'on\n' });
+    o.asks(['app/two.txt'], 'the next work');
+    o.squash();
+    o.asks([], 'landed too');
+  });
+});
+
+T('RED-PROOF merged: two blocks the lane put in another order, and main put back, whichever of them git says has moved', () => {
+  // Which way a move is read must not hang on the names, so there are several.
+  for (const [one, two] of [['load', 'save'], ['open', 'close'], ['get', 'put'], ['read', 'write']]) {
+    const api = (...names) => ({ 'app/api.js': names.map((n) => fnOf(n)).join('\n') });
+    inFiles(api(one, two, 'drop', 'list'), (o, w) => {
+      o.lane(api(two, one, 'drop', 'list'));
+      o.squash();
+      o.main(api(two, one, 'drop', 'count'));
+      o.asks([], 'a neighbour\'s function further down');
+      o.revert(w.repo, 'HEAD~1');
+      o.asks(['app/api.js'], `${one} and ${two}, back in the old order`);
+      o.main(api(one, two, 'drop', 'count', 'list'));
+      o.revert(w.repo, 'HEAD~1');
+      o.asks([], `${one} and ${two}, and the revert reverted`);
+    });
+  }
+});
+
+T('RED-PROOF merged: what the lane undid of a neighbour\'s is work of its own, until main has it', () => {
+  const FILE = 'app/word.txt';
+  const word = (letters) => ({ [FILE]: `${[...letters].join('\n')}\n` });
+  const drop = (dir, rel) => { g(dir, ['rm', '-q', rel]); commit(dir, 'gone'); };
+  /**
+   * What a neighbour does once the lane has landed, how the lane undoes that, and the file it is about.
+   * @type {Record<string, [(o: any, w: any) => void, (o: any, w: any) => void, string]>}
+   */
+  const flows = {
+    'git revert': [(o) => o.main(word('abXdefgS')), (o, w) => { o.pull(); o.revert(w.tree, 'main'); }, FILE],
+    'by hand': [(o) => o.main(word('abXdefgS')), (o) => { o.pull(); o.lane(word('abXdefgh')); }, FILE],
+    'a file it added': [(o) => o.main({ 'app/new.txt': 'on\n' }), (o, w) => { o.pull(); drop(w.tree, 'app/new.txt'); }, 'app/new.txt'],
+    'a file it deleted': [(o, w) => drop(w.repo, 'app/old.txt'), (o) => { o.pull(); o.lane({ 'app/old.txt': 'on\n' }); }, 'app/old.txt'],
+    'in the merge itself': [(o) => o.main(word('abXdefgS')), (o, w) => { o.lane({ 'app/one.txt': 'on\n' }); o.squash(); g(w.tree, ['merge', '-q', '-s', 'ours', '--no-edit', 'main']); }, FILE],
+    'a line of it, in the merge': [(o) => o.main(word('aSbXdefgS')), (o, w) => {
+      o.lane({ 'app/one.txt': 'on\n' });
+      g(w.tree, ['merge', '-q', '--no-commit', 'main']);
+      o.lane(word('abXdefgS'));
+      o.asks([FILE, 'app/one.txt'], 'and the other file');
+    }, FILE],
+  };
+  for (const [why, [neighbour, undo, rel]] of Object.entries(flows)) inFiles({ ...word('abcdefgh'), 'app/old.txt': 'on\n' }, (o, w) => {
+    o.lane(word('abXdefgh'));
+    o.squash();
+    neighbour(o, w);
+    undo(o, w);
+    o.asks([rel, ...(why.startsWith('a line') ? ['app/one.txt'] : [])], why);
+    o.merge();
+    o.asks([], `${why}, and landed`);
+  });
+  inFiles(word('abcdefgh'), (o, w) => {
+    o.lane(word('abXdefgh'));
+    o.lane(word('abXdefYh'));
+    o.pick(`${BRANCH}~1`);
+    o.pull();
+    o.revert(w.tree, 'HEAD^1');
+    o.asks([], 'an undo of what main never had, after a pull');
+  });
+  inFiles(word('abcdefgh'), (o, w) => {
+    o.lane(word('abXdefgh'));
+    o.main(word('abSdefgh'));
+    assert.throws(() => o.pull());
+    o.lane(word('abXSdefgh'));
+    o.asks([FILE], 'a conflict the lane settled');
+    o.squash();
+    o.asks([], 'and main has it as the lane settled it');
+    o.pull();
+    o.lane(word('abXSYdefgh'));
+    o.revert(w.tree);
+    o.asks([], 'an undo of its own work is nothing to land');
+  });
+});
+
+T('merged: a long series picked onto one file does not ask git about every pair of commits', () => {
+  const lines = Array.from({ length: 40 }, (_, i) => `line ${i}`);
+  const neighbour = { 'app/long.txt': [...lines, 'a neighbour'].join('\n') };
+  inFiles({ 'app/long.txt': lines.join('\n') }, (o, w) => {
+    for (let i = 0; i < 12; i++) { lines[i] += ' lane'; o.lane({ 'app/long.txt': lines.join('\n') }); }
+    o.main(neighbour);
+    g(w.repo, ['cherry-pick', `main~1..${BRANCH}`]);
+    const trace = path.join(w.ws, 'trace');
+    o.asks([], 'picked', { GIT_TRACE: trace });
+    const asked = fs.readFileSync(trace, 'utf8').split('\n').filter((l) => /built-in: git merge-(?:tree|base)/.test(l)).length;
+    assert.ok(asked < 40, `${asked} questions for 12 commits`);
   });
 });
 
@@ -1949,6 +2132,56 @@ T('RED-PROOF merged: work that main lost and got back, or got twice, is judged b
       o.merge();
       o.asks([], 'the last line is all there is of it');
     },
+    'a line written, undone and written again, and the last of the three not picked': (o, w) => {
+      o.lane(word('Xbcdefghi'));
+      o.revert(w.tree);
+      o.revert(w.tree);
+      o.pick(`${BRANCH}~2`, `${BRANCH}~1`);
+      o.asks(['app/word.txt'], 'main has it undone');
+      o.pick(BRANCH);
+      o.asks([], 'all three');
+    },
+    'one line of two that are the same, reverted, and the next commit picked': (o, w) => {
+      o.main(word('la}n.iblx.xnoao}l}oxl}io'));
+      o.pull();
+      o.lane(word('la}n.iblx.xnoao}l}oxxl}io'));
+      o.merge();
+      o.pull();
+      o.lane(word('}n.iblx.xnoao}l}oxxl}io'));
+      o.revert(w.repo, '-m', '1', 'HEAD');
+      o.main(word('la}n.ibl}nalxxxnoao}l}oxl}io'));
+      o.pick(BRANCH);
+      o.asks(['app/word.txt'], 'the second one is still gone');
+    },
+    'landed and then undone, and main had gone back to that version before it came': (o, w) => {
+      o.main(word('abcdefghS'));
+      o.lane(word('Xbcdefghi'));
+      o.revert(w.repo);
+      o.merge();
+      o.revert(w.tree);
+      o.asks(['app/word.txt'], 'the undo is not on main');
+      o.merge();
+      o.asks([], 'now it is');
+    },
+    'a file taken away and written again shorter, and the old one put back on main': (o, w) => {
+      g(w.tree, ['rm', '-q', 'app/word.txt']);
+      commit(w.tree, 'gone');
+      o.squash();
+      o.pull();
+      o.lane(word('ab'));
+      o.revert(w.repo);
+      o.asks(['app/word.txt'], 'all of its lines are there, and all the others');
+    },
+    'two blocks changed round, one of them made smaller, put back, and that reverted': (o, w) => {
+      o.lane(word('cdefabghi'));
+      o.squash();
+      o.main(word('cabghi'));
+      o.asks([], 'the lane\'s order');
+      o.main(word('abcghi'));
+      o.asks(['app/word.txt'], 'the old order');
+      o.revert(w.repo);
+      o.asks([], 'the lane\'s order again');
+    },
     'rebased, undone, and back with a neighbour\'s line': (o, w) => {
       o.lane(word('Xbcdefghi'));
       o.main({ 'app/one.txt': 'on\n' });
@@ -2084,15 +2317,15 @@ T('RED-PROOF merged: an undo, a detour or a rename on the way is followed, which
       o.asks([], 'both lines');
     },
     'a file main renamed': (o, w) => { o.lane(put(A)); g(w.repo, ['mv', LIST, 'app/moved.txt']); commit(w.repo, 'moved'); o.pull(); o.merge(); o.asks([], 'pulled, landed'); o.main({ 'app/moved.txt': list() }); o.asks(['app/moved.txt'], 'and taken back under the new name'); },
-    ...Object.fromEntries([0, 1].map((n) => [`a file the lane renamed ${n}`, (o, w) => {
+    ...Object.fromEntries(['merged', 'pulled', 'squashed'].map((how) => [`a file the lane renamed, ${how}`, (o, w) => {
       // Seeing through this one takes git's merge of two trees, which came with 2.38. An older git gets a no.
       if (spawnSync('git', ['-C', w.repo, 'merge-tree', '--write-tree', 'HEAD', 'HEAD']).status !== 0) return;
       g(w.tree, ['mv', LIST, 'app/moved.txt']);
       o.lane({ 'app/moved.txt': A });
       o.main(put(list({ i: ' neighbour' })));
-      if (n) o.pull();
-      o.merge();
-      o.asks([], `with a neighbour's line, ${n ? 'pulled' : 'merged'}`);
+      if (how === 'pulled') o.pull();
+      if (how === 'squashed') o.squash(); else o.merge();
+      o.asks([], `with a neighbour's line, ${how}`);
     }])),
   };
   for (const flow of Object.values(flows)) inFiles(put(list()), flow);

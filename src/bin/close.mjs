@@ -37,6 +37,7 @@
 // Gates this driver deliberately does NOT run: anything that writes to a tracker. A close reports;
 // filing is a separate, explicit act.
 
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -201,11 +202,14 @@ function mergerFor(repoDir) {
       } else if (mark >= 0) at = mark;
       else (at < 0 ? out : held[at]).push(line);
     }
-    const merged = out.join('\n');
+    let merged = out.join('\n');
     // git ends every line in a conflict, the last one of a file that has none too.
-    const same = [oi, ti, bi].find((id) => texts.get(id) === merged || (r.status && !texts.get(id)?.endsWith('\n') && `${texts.get(id)}\n` === merged)) ?? `merged${texts.size}`;
-    texts.set(same, merged);
-    return `${mode} ${same}`;
+    if (r.status && [oi, ti].some((id) => `${texts.get(id)}\n` === merged)) merged = merged.slice(0, -1);
+    // The id git would give it, so that it is equal to any version that has the same bytes.
+    const bytes = Buffer.from(merged, 'latin1');
+    const id = createHash(oi.length === 64 ? 'sha256' : 'sha1').update(`blob ${bytes.length}\0`).update(bytes).digest('hex');
+    texts.set(id, merged);
+    return `${mode} ${id}`;
   };
   const kept = (base, side, lane) => {
     if (side === base) return true;

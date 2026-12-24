@@ -136,7 +136,7 @@ export function both(before, one, oneHunks, two, twoHunks) {
  * it put nothing in their place. A cut is what became of part of it: `text` stood where `lo` to `hi` is now,
  * the mark's own lines being number `at` of those. `bare`: nothing was put there instead.
  * @typedef {{lo:number, hi:number, text:string[]|null, at:number[], bare:boolean}} Cut
- * `gone`, for a gap: the lines with a word in them that were nowhere in the file once the mark had taken them out.
+ * `gone`, when it only took lines out: those with a word in them that were nowhere in the file after that, as `plain` has them.
  * `again`: half of those or more are in the file now, wherever it is. `home`: a block that was moved stands there again.
  * @typedef {{at:number[], lo:number, hi:number, out:string[], gap:boolean, gone:string[], again?:boolean, home?:boolean, cuts:Cut[], moot?:boolean}} Mark
  * `moot`: it undid work of the lane's own that main never had, so nobody is owed it, or misses it.
@@ -149,13 +149,19 @@ export const worded = (lines) => lines.filter((l) => /[\w\x80-\xff]/.test(l));
 const sets = new WeakMap();
 /** Whether a version has a line, wherever. @param {string[]} text @returns {Set<string>} */
 export const linesIn = (text) => { if (!sets.has(text)) sets.set(text, new Set(text)); return sets.get(text); };
+/** A line without its indent and without a comma at its end, which only says where in a list it stands. */
+const plain = (l) => l.trim().replace(/,$/, '');
+const plains = new WeakMap();
+const plainIn = (text) => { if (!plains.has(text)) plains.set(text, new Set(text.map(plain))); return plains.get(text); };
 /** Half of these lines or more. None is not half of nothing. */
 const most = (lines, test) => lines.length > 0 && 2 * lines.filter(test).length >= lines.length;
 
 /** @returns {Mark[]} one mark for each place a change touched */
 export const marksOf = (hs, before, after) => hs.map(([a, b, c, d]) => {
   const out = before.slice(a, b);
-  return { at: Array.from({ length: d - c }, (_, i) => c + i), lo: c, hi: d, out, gap: c === d, gone: c === d ? [...new Set(worded(out))].filter((l) => !linesIn(after).has(l)) : [], cuts: [] };
+  // The last entry of a list takes the comma of the one before it along: that is a line taken out as well.
+  const took = within(worded(after.slice(c, d)).map(plain), out.map(plain));
+  return { at: Array.from({ length: d - c }, (_, i) => c + i), lo: c, hi: d, out, gap: c === d, gone: took ? [...new Set(worded(out).map(plain))].filter((l) => !plainIn(after).has(l)) : [], cuts: [] };
 });
 
 /** Whether a change moves text: a line with a word in it goes out in one place and comes in in another. */
@@ -207,18 +213,11 @@ function through(at, hs) {
 }
 
 /**
- * Whether a commit did all that a clean merge would have done, and somebody's edit besides. The three changes are what
- * the merge does, what the commit has beyond it, and what the commit did. For each place the merge touches, one
- * change of the commit's own takes out every line of it and puts in every line of it, and nothing beyond the merge
- * touches a place it only took lines out of.
+ * Whether a commit did all that a clean merge would have done, and somebody's edit elsewhere in the file besides: each
+ * change of the merge is one of the commit's own, line for line and with nothing more in it. A line like the lane's
+ * inside a larger change can be part of another block that took the place of the one the lane wrote in.
  */
-export function does(merge, beyond, all) {
-  return merge.length > 0 && merge.every(([a, b, c, d]) => {
-    const { kept } = through(Array.from({ length: d - c }, (_, i) => c + i), beyond);
-    return kept.length === d - c && all.some(([x, y, z, w]) => x <= a && y >= b && kept.every((n) => n >= z && n < w))
-      && (c < d || !beyond.some(([x, y]) => x <= c && y >= c));
-  });
-}
+export const does = (merge, merged, all, after) => merge.length > 0 && merge.every(([a, b, c, d]) => all.some(([x, y, z, w]) => x === a && y === b && same(merged.slice(c, d), after.slice(z, w))));
 
 /** `few` in `many`, in order. */
 const within = (few, many) => { let i = 0; for (const l of many) if (i < few.length && l === few[i]) i++; return i === few.length; };
@@ -290,8 +289,8 @@ function step(mark, hs, before, after, mine, moved) {
   // A block the lane moved is back where it was, also when it was the one beside it that a change moved.
   const home = mine ? !!mark.home && !moved : !!mark.home || (moved && stoodAt(mark.out, after, lo, hi) && !stoodAt(mark.out, before, mark.lo, mark.hi));
   // What the lane writes somewhere itself is not back.
-  const gone = mine ? mark.gone.filter((l) => linesIn(before).has(l) || !linesIn(after).has(l)) : mark.gone;
-  const again = most(gone, (l) => linesIn(after).has(l));
+  const gone = mine ? mark.gone.filter((l) => plainIn(before).has(l) || !plainIn(after).has(l)) : mark.gone;
+  const again = most(gone, (l) => plainIn(after).has(l));
   return { ...mark, at: kept.sort((x, y) => x - y), lo, hi, gap, gone, again, home, cuts };
 }
 
@@ -307,7 +306,7 @@ function carried({ marks, hs, lines }, other, after) {
   // A file the other side does not have and that changed all the same was renamed: the change came from its old name.
   const now = new Map(follow(was, hs, lines, after, !other.lines.length));
   for (const [key, mark] of now) {
-    if (mark && !other.marks.has(key) && !was.get(key).again) now.set(key, { ...mark, gone: mark.gone.filter((l) => !linesIn(after).has(l)), again: false });
+    if (mark && !other.marks.has(key) && !was.get(key).again) now.set(key, { ...mark, gone: mark.gone.filter((l) => !plainIn(after).has(l)), again: false });
   }
   if (counts && same(after, other.lines)) for (const [key, mark] of marks) if (mark?.moot && isLive(now.get(key))) now.set(key, token(true));
   return { was, now };

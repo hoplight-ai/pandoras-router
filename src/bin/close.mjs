@@ -138,9 +138,9 @@ function treeVersions(dir, rev, paths) {
 //   arrival           a merge that has the lane's commit behind it, or a commit of main's own line that
 //                     changed the path (a squash, a rebase or a cherry-pick leaves nothing in the graph), and
 //                     that left the path in a version the lane had, or in the one a clean merge of the lane's
-//                     commit into the version before it gives. A squash may carry somebody else's edit of the
-//                     same file as well: then it did all that the clean merge would have done, in the same
-//                     places, and more. A line that merely is there proves nothing: code repeats itself.
+//                     commit into the version before it gives. A squash may carry somebody else's edit
+//                     elsewhere in the file as well: then each change of the clean merge is one of its own,
+//                     exactly. A line that merely is there proves nothing: code repeats itself.
 //   survival          by position (lib/survival.mjs). The lines the lane wrote, and the gaps where it took
 //                     lines out, are followed from commit to commit. Somebody else's commit that changes one
 //                     of those lines, or puts the old ones back into the gap, took the work back; another that
@@ -509,15 +509,15 @@ function laneChanges({ repoDir, rec, tip, base, BASE, baseSha }) {
         const had = at(parents(picked.commit)[0]).marks;
         return { brought: [{ v: picked.o.v, marks: new Map([...picked.o.marks].filter(([key]) => !had.has(key))) }] };
       }
-      // Or it is two steps: what a clean merge gives, and somebody's edit of that, if there is one. All that the merge
-      // does has to be done, line for line and in its place, and nothing may have come where a line went. A version
-      // the path had before is somebody going back to it, and a brace or a blank line alone could be anybody's.
+      // Or it is two steps: what a clean merge gives, and somebody's edit elsewhere in the file, if there is one. Each
+      // change of the merge has to be there, line for line, in its place and with nothing more. A version the path
+      // had before is somebody going back to it, and a brace or a blank line alone could be anybody's.
       for (const { commit, o } of seen.has(v) ? [] : fits) {
         // In a file that was there it has to have every line of the lane's. This saves asking git.
         if (one.v && ![...o.marks.values()].every((m) => !isLive(m) || m.at.every((n) => linesIn(lines(v)).has(lines(o.v)[n])))) continue;
         if (questions-- < 1) break;
         const merge = cleanly(first, commit, v);
-        if (merge === null || !does(diff(one.v, merge), diff(merge, v), diff(one.v, v))) continue;
+        if (merge === null || !does(diff(one.v, merge), lines(merge), diff(one.v, v), lines(v))) continue;
         if (merge !== v && !diff(one.v, merge).some(([a, b, c, d]) => worded([...lines(one.v).slice(a, b), ...lines(merge).slice(c, d)]).length)) continue;
         const marks = follow(bring(one, like({ o }), merge), diff(merge, v), lines(merge), lines(v));
         if ([...o.marks].every(([key, mark]) => !isLive(mark) || isLive(marks.get(key)))) return { brought: [], marks };
@@ -555,7 +555,7 @@ function laneChanges({ repoDir, rec, tip, base, BASE, baseSha }) {
         return main.marks.has(key) ? there === null && stands(here) : there && !there.moot;
       });
       const none = !owed && !marks.some((key) => main.marks.has(key));
-      paths.push({ path, verdict: none ? 'UNTOUCHED' : owed || lost.some((m) => m.cuts.some((cut) => !cut.text)) ? 'NOT-MERGED' : lost.length ? 'MAIN-MOVED' : 'MERGED', back: theirs !== '' && lost.every((m) => m.gap), beside: !commits.some((c) => writes.get(c)?.get(path) === theirs) });
+      paths.push({ path, verdict: none ? 'UNTOUCHED' : owed || lost.some((m) => m.cuts.some((cut) => !cut.text)) ? 'NOT-MERGED' : lost.length ? 'MAIN-MOVED' : 'MERGED', back: theirs !== '' && lost.every((m) => m.gap || !m.cuts.length), beside: !commits.some((c) => writes.get(c)?.get(path) === theirs) });
     } catch {
       if (by.has(path)) { if (!countable(path).length) continue; work.set(path, countable(path)); }
       paths.push({ path, verdict: 'UNMEASURED' });

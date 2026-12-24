@@ -144,8 +144,8 @@ export function both(before, one, oneHunks, two, twoHunks) {
  * @typedef {Map<string, Mark|null>} Marks
  */
 
-// Bytes above ASCII are letters too: the text is read one byte to a character.
-const worded = (lines) => lines.filter((l) => /[\w\x80-\xff]/.test(l));
+/** The lines with a word in them. Bytes above ASCII are letters too: the text is read one byte to a character. */
+export const worded = (lines) => lines.filter((l) => /[\w\x80-\xff]/.test(l));
 const sets = new WeakMap();
 /** Whether a version has a line, wherever. @param {string[]} text @returns {Set<string>} */
 export const linesIn = (text) => { if (!sets.has(text)) sets.set(text, new Set(text)); return sets.get(text); };

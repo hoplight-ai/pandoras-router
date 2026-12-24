@@ -1767,6 +1767,13 @@ T('RED-PROOF merged: a squash that carries somebody else\'s edit of the file too
     o.asks([FILE], `${why}, reverted`);
   });
   inFiles(word('abcdefgh'), (o) => {
+    o.lane(word('ab}cdefgh'));
+    o.lane(word('ab}cdef}gh'));
+    o.main(word('Sbcdefgh'));
+    o.squash();
+    o.asks([], 'braces alone, and nobody else\'s edit with them');
+  });
+  inFiles(word('abcdefgh'), (o) => {
     o.lane(word('abXdefgh'));
     o.main(word('abSdefgh'));
     o.main(word('abXdefgh'));

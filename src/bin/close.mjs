@@ -59,7 +59,7 @@ import {
   liveShaVerdict, verifyFormLabel, laneCommitFor, freshBaseFromRevList,
 } from '../lib/close.mjs';
 import { buildPlan, runBuild, resolveNpm } from '../lib/build.mjs';
-import { arrive, both, does, follow, hunks, isCut, isLive, join, linesIn, linesOf, marksOf, same, stands, takenBack, token, turned, workOf } from '../lib/survival.mjs';
+import { arrive, both, does, follow, hunks, isCut, isLive, join, linesIn, linesOf, marksOf, same, stands, takenBack, token, turned, workOf, worded } from '../lib/survival.mjs';
 
 // THE WORKSPACE ROOT is the directory holding `_handoffs/` and your repos. It is NEVER the
 // package's own install location, so it comes from $PANDORAS_ROOT or the current directory.
@@ -511,13 +511,14 @@ function laneChanges({ repoDir, rec, tip, base, BASE, baseSha }) {
       }
       // Or it is two steps: what a clean merge gives, and somebody's edit of that, if there is one. All that the merge
       // does has to be done, line for line and in its place, and nothing may have come where a line went. A version
-      // the path had before is somebody going back to it.
+      // the path had before is somebody going back to it, and a brace or a blank line alone could be anybody's.
       for (const { commit, o } of seen.has(v) ? [] : fits) {
         // In a file that was there it has to have every line of the lane's. This saves asking git.
         if (one.v && ![...o.marks.values()].every((m) => !isLive(m) || m.at.every((n) => linesIn(lines(v)).has(lines(o.v)[n])))) continue;
         if (questions-- < 1) break;
         const merge = cleanly(first, commit, v);
         if (merge === null || !does(diff(one.v, merge), diff(merge, v), diff(one.v, v))) continue;
+        if (merge !== v && !diff(one.v, merge).some(([a, b, c, d]) => worded([...lines(one.v).slice(a, b), ...lines(merge).slice(c, d)]).length)) continue;
         const marks = follow(bring(one, like({ o }), merge), diff(merge, v), lines(merge), lines(v));
         if ([...o.marks].every(([key, mark]) => !isLive(mark) || isLive(marks.get(key)))) return { brought: [], marks };
       }

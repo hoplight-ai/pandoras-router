@@ -1640,6 +1640,8 @@ const inFiles = (files, fn) => withLane((w) => {
     merge: (from = BRANCH) => g(w.repo, ['merge', '-q', '--no-ff', '--no-edit', from]),
     squash: () => { g(w.repo, ['merge', '-q', '--squash', BRANCH]); return commit(w.repo, `squashed, ${++n}`); },
     pull: (...how) => g(w.tree, [...(how.length ? how : ['merge', '-q', '--no-edit']), 'main']),
+    /** Never onto the commit's own parent: that gives the very same commit, when it takes less than a second. */
+    pick: (...revs) => { g(w.repo, ['commit', '-q', '--allow-empty', '-m', 'a neighbour']); g(w.repo, ['cherry-pick', ...revs]); },
     revert: (dir, ...rev) => g(dir, ['revert', '--no-edit', ...(rev.length ? rev : ['HEAD'])]),
     /** What the merged gate says: '' for yes, otherwise the files it names. */
     asks(want, why) {
@@ -1699,6 +1701,411 @@ T('RED-PROOF merged: a merge that put the lane\'s line into a neighbour\'s block
     o.merge();
     assert.equal(g(w.repo, ['show', 'main:app/config.json']), file(block('b'), block('new', retry), ...rest).trim(), 'premise: git put it into the new block');
     o.asks(['app/config.json'], 'it stands in another block');
+    assert.match(w.close().gate('merged').note, /NOT on main/, 'it never came, which is not the same as moved');
+  });
+});
+
+T('RED-PROOF merged: work that main lost and got back, or got twice, is judged by what main has now', () => {
+  const X = 'app/new.txt';
+  const block = (name, url = '/x') => `  "${name}": {\n    "url": "${url}",\n    "on": true\n  },\n`;
+  // Every block's first line is in the file a second time, so only where it stands can tell.
+  const file = (...all) => `{\n${all.join('')}  "last": 1\n}\n${['a', 'b', 'c', 'd', 'mine'].map((n) => `  "${n}": {\n`).join('')}`;
+  const [a, b, c, d] = ['a', 'b', 'c', 'd'].map((n) => block(n));
+  const put = (text) => ({ [LIST]: text });
+  const four = { [X]: 'one\ntwo\nthree\nfour\n' };
+  const next = (w, then) => { g(w.repo, ['checkout', '-q', '-B', 'next']); then(); g(w.repo, ['checkout', '-q', 'main']); };
+  const word = (letters) => ({ 'app/word.txt': `${[...letters].join('\n')}\n` });
+  /** @type {Record<string, (o: any, w: any) => void>} */
+  const flows = {
+    'a neighbour drops a line of it on an integration branch': (o, w) => {
+      o.lane(four);
+      next(w, () => { o.merge(); o.main({ [X]: 'one\nthree\nfour\n' }); });
+      o.merge('next');
+      o.asks([X], 'with the file');
+    },
+    'a neighbour drops a line main had, on an integration branch': (o, w) => {
+      o.lane(four);
+      o.merge();
+      o.pull();
+      o.lane({ [X]: 'zero\none\ntwo\nthree\nfour\n' });
+      next(w, () => { o.merge(); o.main({ [X]: 'zero\none\nthree\nfour\n' }); });
+      o.merge('next');
+      o.asks([X], 'with the next line');
+    },
+    'picked, reverted, and landed by an integration branch': (o, w) => {
+      o.lane(put(file(a, b, block('mine'), c, d)));
+      o.main(put(file(a, b, c, block('d', '/neighbour'))));
+      o.pick(BRANCH);
+      o.revert(w.repo);
+      o.asks([LIST], 'reverted');
+      next(w, () => { o.merge(); o.main(put(file(a, b, block('mine'), block('beside'), block('d', '/neighbour')))); });
+      o.merge('next');
+      o.asks([], 'landed again');
+    },
+    'squashed, and changed beside it on an integration branch': (o, w) => {
+      o.lane(word('Xbcdefghi'));
+      o.squash();
+      next(w, () => { g(w.repo, ['reset', '-q', '--hard', 'HEAD~1']); o.merge(); o.main(word('XbcdefghZ')); });
+      o.merge('next');
+      o.asks([], 'both ways');
+    },
+    'undone in the lane and on main, and back when the undo was reverted': (o, w) => {
+      o.lane(word('Xbcdefghi'));
+      o.squash();
+      o.revert(w.tree);
+      o.pick(BRANCH);
+      o.revert(w.repo);
+      o.lane(word('abcdefghY'));
+      o.squash();
+      o.asks(['app/word.txt'], 'the next line brought no undo');
+    },
+    'undone in the lane, and pulled back in beside a block that looks the same': (o, w) => {
+      const x = block('x');
+      o.lane(put(file(a, b, block('mine'), c, d)));
+      o.main(put(file(a, x, b, c, d)));
+      o.squash();
+      o.main(put(file(a, x, block('mine'), c, d)));
+      o.revert(w.tree);
+      o.pull();
+      o.merge();
+      o.asks([LIST], 'it stands on both');
+    },
+    'reverted, rebased and squashed again': (o, w) => {
+      o.lane(put(file(a, block('b', '/lane'), c, d)));
+      o.squash();
+      o.main({ 'app/one.txt': 'on\n' });
+      o.revert(w.repo, 'HEAD~1');
+      o.pull();
+      o.pull('rebase', '-q');
+      o.lane({ 'api/two.txt': 'on\n' });
+      o.squash();
+      o.asks([], 'the rebased copy');
+    },
+    'undone in the lane, and changed on main': (o, w) => {
+      o.lane(put(file(a, block('b', '/lane'), c, d)));
+      o.pick(BRANCH);
+      o.revert(w.tree);
+      o.main(put(file(a, block('b', '/neighbour'), c, d)));
+      o.asks([LIST], 'what it replaced is not back');
+    },
+    'undone in the lane after main had both': (o, w) => {
+      o.lane(word('abcdefgi'));
+      o.lane(word('abXcdefgi'));
+      o.pick(`${BRANCH}~1`, BRANCH);
+      o.revert(w.tree);
+      o.asks(['app/word.txt'], 'not landed');
+      o.merge();
+      o.asks(['app/word.txt'], 'and the merge left it out');
+    },
+    'undone in the lane, which then pulls it back in': (o, w) => {
+      o.lane(put(file(a, block('b', '/lane'), c, d)));
+      o.squash();
+      o.revert(w.repo);
+      o.pull();
+      o.pick(`${BRANCH}^1`);
+      o.revert(w.tree, 'HEAD^1');
+      o.pull();
+      o.asks([LIST], 'it stands on both');
+    },
+    'a new file undone, and the undo landed': (o, w) => {
+      o.lane(four);
+      o.squash();
+      o.revert(w.repo);
+      next(w, () => o.merge());
+      o.merge('next');
+      o.revert(w.tree);
+      o.pick(BRANCH);
+      o.lane({ 'app/one.txt': 'on\n' });
+      o.squash();
+      o.asks([], 'gone on both');
+    },
+    'two new files undone, and a neighbour\'s of the same name': (o, w) => {
+      o.lane(four);
+      o.revert(w.tree);
+      next(w, () => o.merge());
+      o.merge('next');
+      o.lane({ [X]: 'five\n' });
+      o.revert(w.tree);
+      o.main({ [X]: 'six\n' });
+      o.lane({ 'app/one.txt': 'on\n' });
+      o.pick(BRANCH);
+      o.asks([], 'nobody misses it');
+    },
+    'an undo reverted on main': (o, w) => {
+      o.lane(put(file(a, b, c, block('d', '/lane'))));
+      o.lane(put(file(a, b, c, block('d', '/again'))));
+      o.revert(w.tree);
+      g(w.repo, ['merge', '-q', '--ff-only', BRANCH]);
+      o.asks([], 'landed');
+      o.revert(w.repo);
+      o.asks([LIST], 'main is back at an older version of the lane\'s');
+    },
+    'landed and undone and landed, and the undo reverted': (o, w) => {
+      for (const land of [() => g(w.repo, ['merge', '-q', '--ff-only', BRANCH]), () => o.pick(BRANCH)]) {
+        o.lane(word('abXcdefghi'));
+        land();
+        o.revert(w.tree);
+        land();
+        o.asks([], 'undone on both');
+        o.revert(w.repo);
+        o.asks(['app/word.txt'], 'what the lane undid is back');
+        g(w.repo, ['reset', '-q', '--hard', 'HEAD~1']);
+      }
+    },
+    'a new file changed by a neighbour, and undone in the lane alone': (o, w) => {
+      o.lane(four);
+      o.squash();
+      o.main({ [X]: 'one\ntwo\nthree\nfive\n' });
+      o.revert(w.tree);
+      o.merge();
+      o.asks([X], 'the rest of it stands');
+    },
+    'a new file reverted, and written again in other words': (o, w) => {
+      o.lane(four);
+      o.merge();
+      o.revert(w.repo, '-m', '1', 'HEAD');
+      o.lane({ 'app/one.txt': 'on\n' });
+      o.pull();
+      o.lane({ [X]: 'five\nsix\n' });
+      o.merge();
+      o.asks([X], 'the first ones are gone');
+    },
+    'undone before it landed': (o, w) => {
+      o.lane(word('bcdefghi'));
+      next(w, () => o.merge());
+      o.merge('next');
+      o.lane(word('bcdeXfghi'));
+      o.revert(w.tree);
+      o.pull();
+      o.lane({ 'app/one.txt': 'on\n' });
+      o.squash();
+      o.asks([], 'only what is left counts');
+    },
+    'one line changed twice, picked beside a neighbour\'s': (o, w) => {
+      o.lane(word('abXdefghi'));
+      o.lane(word('abYdefghi'));
+      o.main(word('abcdefgZi'));
+      o.pick(`${BRANCH}~1`, BRANCH);
+      o.asks([], 'picked');
+    },
+    'a new file and a change to it, squashed, reverted, and picked one by one': (o, w) => {
+      o.lane(four);
+      o.lane({ [X]: 'one\ntwo\nthree\nfive\n' });
+      o.squash();
+      o.revert(w.repo);
+      o.pick(`${BRANCH}~1`, BRANCH);
+      o.asks([], 'picked');
+    },
+    'a new file undone, but a pull brought it back, and the lane goes on in it': (o, w) => {
+      o.lane(four);
+      o.squash();
+      o.revert(w.tree);
+      o.pull();
+      o.lane({ [X]: 'one\ntwo\nthree\nfive\n' });
+      o.squash();
+      o.asks([X], 'most of what it took out is there');
+    },
+    'a line, another and its undo, picked one by one': (o, w) => {
+      o.lane(word('Xbcdefghi'));
+      o.lane(word('XbcdeYfghi'));
+      o.revert(w.tree);
+      o.pick(`${BRANCH}~2`, `${BRANCH}~1`, BRANCH);
+      o.asks([], 'all three');
+    },
+    'the undo of a landed line, lost in the next merge': (o, w) => {
+      o.lane(word('Xbcdefghi'));
+      o.lane(word('XbcdeYfghi'));
+      o.pick(`${BRANCH}~1`, BRANCH);
+      o.revert(w.tree);
+      o.lane(word('XbcdefghZ'));
+      o.merge();
+      o.asks(['app/word.txt'], 'the line is still there');
+    },
+    'landed with a line too many, reverted, and landed without it': (o, w) => {
+      o.lane(word('Xbcdefghi'));
+      o.lane(word('XbcdeYfghi'));
+      o.squash();
+      o.revert(w.repo);
+      o.revert(w.tree);
+      o.squash();
+      o.asks([], 'the lane took that line out itself');
+    },
+    'a line landed, then written twice more and once undone, picked one by one': (o, w) => {
+      o.lane(word('Xbcdefghi'));
+      o.merge();
+      o.lane(word('Ybcdefghi'));
+      o.lane(word('Zbcdefghi'));
+      o.revert(w.tree);
+      o.pick(`${BRANCH}~2`, `${BRANCH}~1`, BRANCH);
+      o.asks([], 'main has what the lane ended with');
+    },
+    'a line undone, landed, written again and undone again': (o, w) => {
+      for (const land of [() => o.merge(), () => o.pull()]) {
+        o.lane(word('Xbcdefghi'));
+        o.revert(w.tree);
+        land();
+      }
+      o.lane(word('abcdefghZ'));
+      o.merge();
+      o.asks([], 'the last line is all there is of it');
+    },
+    'rebased, undone, and back with a neighbour\'s line': (o, w) => {
+      o.lane(word('Xbcdefghi'));
+      o.main({ 'app/one.txt': 'on\n' });
+      o.pull('rebase', '-q');
+      o.revert(w.tree);
+      g(w.repo, ['merge', '-q', '--ff-only', BRANCH]);
+      o.main(word('abcdefghZ'));
+      o.revert(w.repo, 'HEAD~1');
+      o.asks(['app/word.txt'], 'the commit from before the rebase did not land here');
+    },
+    'two commits, squashed beside a neighbour\'s': (o) => {
+      o.lane(word('Xbcdefghi'));
+      o.lane(word('XbcdefghY'));
+      o.main(word('abcdZfghi'));
+      o.squash();
+      o.asks([], 'squashed');
+    },
+    'undone, and kept by the merge, and then written over': (o, w) => {
+      o.lane(word('abcdeXfghi'));
+      o.pick(BRANCH);
+      o.lane(word('abcdefghi'));
+      o.main(word('abcdeXZfghi'));
+      o.merge();
+      o.pull();
+      o.lane(word('abcdeXVfghi'));
+      o.merge();
+      o.asks(['app/word.txt'], 'the neighbour\'s line beside it');
+      o.lane(word('abcdeYVfghi'));
+      o.merge();
+      o.asks([], 'the line itself');
+    },
+    'squashed, reset away in the lane, and reverted': (o, w) => {
+      o.lane(word('Xbcdefghi'));
+      o.squash();
+      g(w.tree, ['reset', '-q', '--hard', 'HEAD~1']);
+      o.lane(word('abcdefghY'));
+      o.revert(w.repo);
+      o.merge();
+      o.asks(['app/word.txt'], 'the first one was landed and is gone');
+    },
+    'reverted, and rebased in other words': (o, w) => {
+      o.lane(word('Xbcdefghi'));
+      o.squash();
+      o.revert(w.repo);
+      o.pull();
+      o.pull('rebase', '-q');
+      write(w.tree, 'app/word.txt', 'a\nb\nc\nd\ne\nf\ng\nh\nY\n');
+      g(w.tree, ['commit', '-q', '-a', '--amend', '--no-edit']);
+      o.merge();
+      o.asks([], 'the amended copy');
+    },
+    'a commit the lane took back before anybody had it': (o, w) => {
+      o.lane({ 'api/two.txt': 'on\n' });
+      g(w.tree, ['reset', '-q', '--hard', 'HEAD~1']);
+      o.lane(word('Xbcdefghi'));
+      o.merge();
+      assert.match(w.close().gate('merged').note, /all 1 touched/, 'one path is the lane\'s');
+    },
+    'nothing but a commit and its undo': (o, w) => {
+      o.lane(word('Xbcdefghi'));
+      o.revert(w.tree);
+      const r = w.close();
+      assert.equal(r.gate('merged').value, 'skip', r.gate('merged').note);
+      notDone(r, 'there is nothing to land');
+    },
+    'a merge that kept the wrong one of two blocks, reverted': (o, w) => {
+      o.lane(put(file(a, block('mine'), b, c, d)));
+      o.squash();
+      o.main(put(file(a, block('mine'), c, d)));
+      o.lane(put(file(a, block('mine'), b, d)));
+      o.merge();
+      o.revert(w.repo, '-m', '1', 'HEAD');
+      o.asks([LIST], 'main is back at the version it had before');
+    },
+    'a block changed and then taken out, reverted, and another merge': (o, w) => {
+      o.lane(put(file(a, block('b', '/lane'), c, d)));
+      o.lane(put(file(a, c, d)));
+      o.merge();
+      o.main(put(file(a, c, block('d', '/neighbour'))));
+      o.revert(w.repo, '-m', '1', 'HEAD~1');
+      o.asks([LIST], 'the block is back as main had it');
+      o.lane({ 'app/one.txt': 'on\n' });
+      o.merge();
+      o.asks([LIST], 'the merge brought the other file alone');
+    },
+  };
+  for (const flow of Object.values(flows)) inFiles({ ...put(file(a, b, c, d)), ...word('abcdefghi') }, flow);
+});
+
+T('RED-PROOF merged: an undo, a detour or a rename on the way is followed, whichever side made it', () => {
+  const [A, AI] = [list({ a: ' lane' }), list({ a: ' lane', i: ' lane' })];
+  const put = (text) => ({ [LIST]: text });
+  const next = (w, then) => { g(w.repo, ['checkout', '-q', '-b', 'next']); then(); g(w.repo, ['checkout', '-q', 'main']); };
+  /** @type {Record<string, (o: any, w: any) => void>} */
+  const flows = {
+    'taken back on an integration branch before main had it': (o, w) => {
+      o.lane(put(A));
+      next(w, () => { o.merge(); o.revert(w.repo, '-m', '1', 'HEAD'); });
+      o.merge('next');
+      o.asks([LIST], 'not pulled');
+      o.pull();
+      o.asks([LIST], 'pulled');
+    },
+    'the lane\'s undo, which a pull undid': (o, w) => { o.lane(put(A)); o.squash(); o.revert(w.tree); o.pull(); o.asks([LIST], 'pulled'); o.main({ 'api/two.txt': 'on\n' }); o.lane({ 'app/one.txt': 'on\n' }); o.merge(); o.asks([LIST], 'and landed'); },
+    'the lane\'s undo, which a merge left out': (o, w) => { o.lane(put(A)); o.squash(); o.revert(w.tree); o.merge(); o.asks([LIST], 'merged'); },
+    'the lane\'s undo, landed': (o, w) => {
+      o.lane(put(A));
+      o.squash();
+      o.revert(w.tree);
+      o.pick(BRANCH);
+      o.asks([], 'picked');
+      o.revert(w.repo);
+      o.asks([LIST], 'and taken back');
+    },
+    'main back at what the lane had before a rebase': (o, w) => {
+      o.lane(put(A));
+      o.main({ 'api/two.txt': 'on\n' });
+      o.pull('rebase', '-q');
+      o.lane(put(AI));
+      o.pick(`${BRANCH}~1`, BRANCH);
+      o.main({ 'api/two.txt': 'on and on\n' });
+      o.asks([], 'picked');
+      o.revert(w.repo, 'HEAD~1');
+      o.asks([LIST], 'the second one taken back');
+    },
+    'picked one by one over a neighbour\'s line': (o, w) => { o.lane(put(A)); o.lane(put(AI)); o.main(put(list({ e: ' neighbour' }))); o.pick(`${BRANCH}~1`, BRANCH); o.asks([], 'picked'); },
+    'next to a neighbour\'s line, joined by hand': (o, w) => {
+      o.lane(put(A));
+      o.main(put(list({ b: ' neighbour' })));
+      assert.throws(() => o.pull(), 'premise: git leaves it to a person');
+      o.lane(put(list({ a: ' lane', b: ' neighbour' })));
+      o.merge();
+      o.asks([], 'both lines');
+    },
+    'a file main renamed': (o, w) => { o.lane(put(A)); g(w.repo, ['mv', LIST, 'app/moved.txt']); commit(w.repo, 'moved'); o.pull(); o.merge(); o.asks([], 'pulled, landed'); o.main({ 'app/moved.txt': list() }); o.asks(['app/moved.txt'], 'and taken back under the new name'); },
+    ...Object.fromEntries([0, 1].map((n) => [`a file the lane renamed ${n}`, (o, w) => {
+      // Seeing through this one takes git's merge of two trees, which came with 2.38. An older git gets a no.
+      if (spawnSync('git', ['-C', w.repo, 'merge-tree', '--write-tree', 'HEAD', 'HEAD']).status !== 0) return;
+      g(w.tree, ['mv', LIST, 'app/moved.txt']);
+      o.lane({ 'app/moved.txt': A });
+      o.main(put(list({ i: ' neighbour' })));
+      if (n) o.pull();
+      o.merge();
+      o.asks([], `with a neighbour's line, ${n ? 'pulled' : 'merged'}`);
+    }])),
+  };
+  for (const flow of Object.values(flows)) inFiles(put(list()), flow);
+  // Landed, taken back, and landed again beside a function a neighbour has added since.
+  const [one, two, mine, other] = ['load', 'save', 'count', 'drop'].map((n) => fnOf(n));
+  inFiles(put([one, two].join('\n')), (o, w) => {
+    o.lane(put([one, mine, two].join('\n')));
+    o.squash();
+    o.revert(w.repo);
+    o.main(put([one, two, other].join('\n')));
+    o.lane(put([fnOf('load', ' // lane'), mine, two].join('\n')));
+    o.merge();
+    o.asks([], 'landed again');
   });
 });
 

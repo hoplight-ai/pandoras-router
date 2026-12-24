@@ -274,14 +274,16 @@
         <h3>merged</h3>
 
         <p>Refuses a branch whose content isn't on main. For every path the lane's own commits changed, it
-        finds the commit that brought the work to <code>origin/main</code> and checks that all of it can
-        still be taken out of the version there now. Somebody else's edit elsewhere in the same file, or
-        right beside the lane's, doesn't count against the lane. Not git ancestry, because a squash merge copies a branch's changes onto main and throws the commit
-        fingerprints away, so <code>git branch --merged</code> says "not merged" about work that's fully
-        shipped. A landing that was reverted since, an edit an integration branch dropped or rewrote on
-        the way, or work left uncommitted in the lane's worktree, is not on main either. A path git can't
-        settle is named in a <code>skip</code>. A lane with no branch, running in place on a target that
-        isn't a git repository, records <code>n/a</code>.</p>
+        finds the commit that brought the work to <code>origin/main</code>, in git's own record, and then
+        follows the places where the work stands through every later commit. Somebody else's edit elsewhere
+        in the same file, or right beside the lane's, doesn't count against the lane. A line that merely
+        looks like the lane's doesn't count for it. Not git ancestry, because a squash merge copies a
+        branch's changes onto main and throws the commit fingerprints away, so <code>git branch
+        --merged</code> says "not merged" about work that's fully shipped. A landing that was reverted
+        since, an edit an integration branch dropped or rewrote on the way, or work left uncommitted in the
+        lane's worktree, is not on main either. A path git can't settle is named in a <code>skip</code>. A
+        lane with no branch, running in place on a target that isn't a git repository, records
+        <code>n/a</code>.</p>
 
         <h3>green</h3>
 

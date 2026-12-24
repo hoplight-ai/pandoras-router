@@ -1,11 +1,11 @@
 // @ts-check
-// survival.mjs — whether a file still holds a change that is known to have been in it.
+// survival.mjs — where the lines a lane wrote stand, followed by position from one version of a file to the next.
 //
-// The question is never "would merging the change in again alter the file". Code repeats itself: `}`, a blank
-// line and `return r;` belong to every function, and git lines a second merge up on them and puts a function
-// in twice, without a conflict, in a file that already has it. So the change is taken OUT of the file
-// instead, starting from a version that is known to hold it, and what could not be taken out is what the
-// file has lost. Nothing here reads git or the disk.
+// Code repeats itself: `}`, a blank line and `return r;` belong to every function, so nothing here looks for
+// a line in a file, or counts how many there are of it. A mark is a place: the lines a commit wrote, or the gap
+// it left where it took lines out. Each later version moves the mark by the difference between the two versions,
+// and a version that changes one of its lines, or puts what was taken out back into its gap or right around it,
+// cuts it. A cut mends when a later version undoes exactly that. Nothing here reads git or the disk.
 
 /**
  * One version of a path as lines. The mode is a line, so a mode change is work like any other. What does not
@@ -24,15 +24,6 @@ export function linesOf(version, text = '') {
 }
 
 export const same = (a, b) => a === b || (a.length === b.length && a.every((l, i) => l === b[i]));
-
-/** How many more of each line `a` has than `b`. Lines they have equally many of are left out. */
-export function net(a, b) {
-  const n = new Map();
-  for (const l of a) n.set(l, (n.get(l) ?? 0) + 1);
-  for (const l of b) n.set(l, (n.get(l) ?? 0) - 1);
-  for (const [l, k] of n) if (!k) n.delete(l);
-  return n;
-}
 
 // Past this many changed lines two versions are lined up at their ends alone, which can only read work as lost.
 const MOST = 4000;
@@ -66,6 +57,9 @@ function align(a, b) {
   return to;
 }
 
+// How far each step of the search below had come, one after the other: step `d` starts at d * (d + 2).
+let steps = new Int32Array(1024);
+
 /** The same for `a` from `i` to `n` and `b` from `j` to `m` alone: a longest common subsequence (Myers). */
 function fill(a, b, to, i, j, n, m) {
   for (; i < n && j < m && a[i] === b[j]; i++, j++) to[i] = j;
@@ -75,9 +69,10 @@ function fill(a, b, to, i, j, n, m) {
   const most = Math.min(N + M, MOST);
   const v = new Int32Array(2 * most + 3);
   const mid = most + 1;
-  const trace = [];
   for (let d = 0; d <= most; d++) {
-    trace.push(v.slice(mid - d - 1, mid + d + 2));
+    const from = d * (d + 2);
+    if (steps.length < from + 2 * d + 3) { const more = new Int32Array(2 * (from + 2 * d + 3)); more.set(steps.subarray(0, from)); steps = more; }
+    steps.set(v.subarray(mid - d - 1, mid + d + 2), from);
     for (let k = -d; k <= d; k += 2) {
       let x = k === -d || (k !== d && v[mid + k - 1] < v[mid + k + 1]) ? v[mid + k + 1] : v[mid + k - 1] + 1;
       while (x < N && x - k < M && a[i + x] === b[j + x - k]) x++;
@@ -85,9 +80,9 @@ function fill(a, b, to, i, j, n, m) {
       if (x < N || x - k < M) continue;
       // Reached both ends: walk back through what each step started from.
       for (let [p, e, at] = [x, d, k]; e >= 0; e--) {
-        const was = trace[e];
-        const up = at === -e || (at !== e && was[at - 1 + e + 1] < was[at + 1 + e + 1]);
-        const from = e ? (up ? was[at + 1 + e + 1] : was[at - 1 + e + 1] + 1) : 0;
+        const was = e * (e + 2) + at + e + 1;
+        const up = at === -e || (at !== e && steps[was - 1] < steps[was + 1]);
+        const from = e ? (up ? steps[was + 1] : steps[was - 1] + 1) : 0;
         while (p > from) { p--; to[i + p] = j + p - at; }
         if (up) at++;
         else { at--; p--; }
@@ -97,136 +92,214 @@ function fill(a, b, to, i, j, n, m) {
   }
 }
 
-/** Stands for the lines of a change that are there, but not in its places. */
-export const MOVED = '\0moved';
-
-/** More than a brace or a blank. */
-export const says = (l) => /\w/.test(l);
-
 /**
- * Take a change out of a file. `held` is a version known to hold it, `bare` the same version without it, and
- * `now` the file. `left` is `now` without it. `gaps` is each place where it is not there to take out: `lost`,
- * the lines added that are missing (counted up) and the lines removed that are back (counted down), and
- * `instead`, what stands there. No gaps means the file holds all of it.
- * @param {string[]} held
- * @param {string[]} bare
- * @param {string[]} now
- * @returns {{left: string[], gaps: Array<{lost: Map<string, number>, instead: string[]}>}}
+ * What changed between two versions, in order: lines `a` to `b` of the first are lines `c` to `d` of the second.
+ * @returns {Array<[number, number, number, number]>}
  */
-export function takeOut(held, bare, now) {
-  const { left, gaps, moved } = part(held, bare, now);
-  // The same lines in another order are not the change: put back in, it has to give what is there.
-  if (moved && !gaps.length && !same(part(bare, held, left).left, now)) gaps.push({ lost: new Map([[MOVED, 1]]), instead: [] });
-  return { left, gaps };
+export function hunks(before, after) {
+  if (same(before, after)) return [];
+  const to = align(before, after);
+  const out = /** @type {Array<[number, number, number, number]>} */ ([]);
+  for (let [i, j] = [0, 0]; i < before.length || j < after.length;) {
+    if (i < before.length && to[i] === j) { i++; j++; continue; }
+    const [a, c] = [i, j];
+    while (i < before.length && to[i] < 0) i++;
+    j = i < before.length ? to[i] : after.length;
+    out.push([a, i, c, j]);
+  }
+  return out;
 }
 
-/** `moved`: a line the change left alone stands somewhere else in `now` than between the same lines.
- * @returns {{left: string[], gaps: Array<{lost: Map<string, number>, instead: string[]}>, moved?: boolean}} */
-function part(held, bare, now) {
-  if (same(held, bare)) return { left: now, gaps: [] };
-  if (same(held, now)) return { left: bare, gaps: [] };
-  const [from, to] = [align(held, bare), align(held, now)];
-  const size = held.length;
-  const added = from.map((x) => x < 0);
-  /** @type {Array<[number, number, number]>} each run of `bare` the change removed, and the line of `held` it stood before */
-  const removed = [];
-  for (let i = 0, next = 0; i <= size; i++) {
-    const at = i < size ? from[i] : bare.length;
-    if (at < 0) continue;
-    if (at > next) removed.push([i, next, at]);
-    next = at + 1;
-  }
-  // `}` before a new function or `}` after it: both say what was added, so the change is whole if either is.
-  for (let i = 0; i < size; i++) {
-    if (from[i] >= 0) continue;
-    let end = i;
-    while (end < size && from[end] < 0) end++;
-    const [above, below] = [i ? from[i - 1] : -1, end < size ? from[end] : bare.length];
-    const there = (by) => { for (let x = i + by; x < end + by; x++) if (to[x] < 0) return false; return true; };
-    // In a row of equal lines nothing says which of them were added, so one missing is one of those.
-    const alike = (by) => {
-      const behind = by < 0 ? held.slice(end + by, end) : held.slice(i, i + by);
-      return held.slice(Math.max(i, i + by), Math.min(end, end + by)).every((l) => behind.includes(l));
-    };
-    const slides = [];
-    if (below === above + 1) {
-      for (let by = -1; i + by >= 0 && from[i + by] === above + by + 1 && held[i + by] === held[end + by]; by--) slides.push(by);
-      for (let by = 1; end + by <= size && from[end + by - 1] === below + by - 1 && held[i + by - 1] === held[end + by - 1]; by++) slides.push(by);
-    }
-    const best = (there(0) ? undefined : slides.find((by) => !alike(by) && there(by))) ?? slides.find((by) => alike(by) && !there(by));
-    if (best) { added.fill(false, i, end); added.fill(true, i + best, end + best); }
-    i = end;
-  }
+/** The same change the other way round, so that undoing one is always seen as its exact opposite. */
+export const turned = (hs) => hs.map(([a, b, c, d]) => [c, d, a, b]);
 
-  const [inHeld, inBare, inNow] = [held, bare, now].map((v) => net(v, []));
-  const gaps = new Map();
-  const keptBefore = (i) => { let a = i - 1; while (a >= 0 && to[a] < 0) a--; return a; };
-  /** What stands in `now` between the two lines of `held` that are still there around line `i`. */
-  const between = (i) => {
-    const a = keptBefore(i);
-    let b = i;
-    while (b < size && to[b] < 0) b++;
-    return now.slice(a < 0 ? 0 : to[a] + 1, b < size ? to[b] : now.length);
-  };
-  const known = new Set(to);
-  /** What stands in `now` where the change took lines out before line `i`: above or below what it put there instead. */
-  const around = (i, sure = (_) => true) => {
-    let [a, b] = [i - 1, i];
-    while (a >= 0 && (to[a] < 0 || from[a] < 0 || !sure(held[a]))) a--;
-    while (b < size && (to[b] < 0 || !sure(held[b]))) b++;
-    const start = a < 0 ? 0 : to[a] + 1;
-    return now.slice(start, b < size ? to[b] : now.length).filter((_, x) => !known.has(start + x));
-  };
-  const gapAt = (i) => {
-    const a = keptBefore(i);
-    if (!gaps.has(a)) gaps.set(a, { lost: new Map(), instead: between(i) });
-    return gaps.get(a);
-  };
-  const drop = new Set();
-  for (let i = 0; i < size; i++) {
-    if (!added[i]) continue;
-    if (to[i] >= 0) { drop.add(to[i]); continue; }
-    const { lost } = gapAt(i);
-    lost.set(held[i], (lost.get(held[i]) ?? 0) + 1);
+/**
+ * Two changes to one version, both made: what a merge gives, lines right next to each other included, which git
+ * leaves to a person. Null when they overlap, or when both put something in at one place and the order is anybody's.
+ */
+export function both(before, one, oneHunks, two, twoHunks) {
+  const all = [...oneHunks.map((h) => ({ h, put: one.slice(h[2], h[3]) })), ...twoHunks.map((h) => ({ h, put: two.slice(h[2], h[3]) }))].sort((x, y) => x.h[0] - y.h[0] || x.h[1] - y.h[1]);
+  const out = [];
+  let [at, last] = [0, /** @type {any} */ (null)];
+  for (const { h: [a, b], put } of all) {
+    if (last && last.a === a && last.b === b && same(last.put, put)) continue;
+    if (a < at || (last && a === at && a === b && last.b === a && last.a === a)) return null;
+    out.push(...before.slice(at, a), ...put);
+    [at, last] = [b, { a, b, put }];
   }
-  const back = new Map(); // line of `now` -> the removed lines to put before it
-  for (const [i, start, end] of removed) {
-    const run = bare.slice(start, end);
-    // Lines that stood once, and that `held` has nowhere, are back when `now` has them all, or one of them
-    // where it stood: somebody else's new function may well say `return x;` too. Lines that
-    // repeat are back when they all stand where the change took them out: at either end of a repeat, since both say the same.
-    const more = (l) => (inNow.get(l) ?? 0) > (inHeld.get(l) ?? 0);
-    const own = run.filter((l) => !inHeld.has(l) && inBare.get(l) === 1 && says(l));
-    const at = [i];
-    if (!(from[i - 1] !== start - 1 || (i < size && from[i] !== end))) {
-      for (let by = 1; from[i - by] === start - by && bare[start - by] === bare[end - by]; by++) at.push(i - by);
-      for (let by = 0; i + by < size && from[i + by] === end + by && bare[start + by] === bare[end + by]; by++) at.push(i + by + 1);
-    }
-    const undone = own.length ? own.every(more) || own.some((l) => more(l) && around(i, (l) => [inHeld, inBare, inNow].every((n) => n.get(l) === 1)).includes(l)) : run.every(more) && at.some((i) => { const there = net(around(i), []); return [...net(run, [])].every(([l, k]) => (there.get(l) ?? 0) >= k); });
-    const before = keptBefore(i);
-    const put = before < 0 ? 0 : to[before] + 1;
-    back.set(put, [...(back.get(put) ?? []), ...run.filter((l) => !undone || !more(l))]);
-    if (!undone) continue;
-    const gap = gapAt(i);
-    for (const l of run.filter(more)) {
-      gap.lost.set(l, (gap.lost.get(l) ?? 0) - 1);
-      if (!gap.instead.includes(l)) gap.instead.push(l);
-    }
-  }
-  const left = [];
-  for (let i = 0; i <= now.length; i++) {
-    left.push(...(back.get(i) ?? []));
-    if (i < now.length && !drop.has(i)) left.push(now[i]);
-  }
-  const moved = held.some((l, i) => to[i] < 0 && !added[i] && inHeld.get(l) === 1 && inNow.get(l) === 1);
-  return { left, gaps: [...gaps.values()], moved };
+  return [...out, ...before.slice(at)];
 }
 
 /**
- * The gaps a later version has not closed. `later` is what `takeOut` finds missing in that one. A gap is
- * closed when the work is there again, and when what stood instead of it has been written over in its turn.
+ * A mark. `at` is its lines, `out` the lines it took out, `lo` to `hi` where those stood, and `gap` says that
+ * it put nothing in their place. A cut is what became of part of it: `text` stood where `lo` to `hi` is now,
+ * the mark's own lines being number `at` of those. `bare`: nothing was put there instead.
+ * @typedef {{lo:number, hi:number, text:string[]|null, at:number[], bare:boolean}} Cut
+ * @typedef {{at:number[], lo:number, hi:number, out:string[], gap:boolean, cuts:Cut[], moot?:boolean}} Mark
+ * `moot`: it undid work of the lane's own that main never had, so nobody is owed it, or misses it.
+ * A key that maps to null is work the lane itself has written over since.
+ * @typedef {Map<string, Mark|null>} Marks
  */
-export function stillOpen(gaps, later) {
-  return gaps.filter((gap) => later.some((now) => now.lost.has(MOVED) || ([...gap.lost].some(([l, k]) => k * (now.lost.get(l) ?? 0) > 0)
-    && (!gap.instead.some(says) || gap.instead.some((l) => says(l) && now.instead.includes(l))))));
+
+/** @returns {Mark[]} one mark for each place a change touched */
+export const marksOf = (hs, before) => hs.map(([a, b, c, d]) => ({ at: Array.from({ length: d - c }, (_, i) => c + i), lo: c, hi: d, out: before.slice(a, b), gap: c === d, cuts: [] }));
+
+/** Work that is known to be there without a line of its own to follow, or, `missing`, known not to be. @returns {Mark} */
+export const token = (missing = false) => ({ at: [], lo: 0, hi: 0, out: [], gap: true, cuts: missing ? [{ lo: 0, hi: 0, text: null, at: [], bare: true }] : [] });
+
+/** The mark when the whole version it came with is gone. @returns {Mark} */
+export const takenBack = (mark) => ({ ...mark, at: [], cuts: [{ lo: 0, hi: 0, text: [], at: [], bare: false }] });
+
+export const isCut = (mark) => !!mark?.cuts.length;
+export const isLive = (mark) => !!mark && !mark.cuts.length;
+/** Whether any of it is there. */
+export const stands = (mark) => !!mark && (isLive(mark) || !!mark.at.length);
+
+/** Where a boundary between two lines goes. `high`: which end of a change across it. `grow`: take in what is put right on it. */
+function edge(hs, x, high, grow) {
+  let by = 0;
+  for (const [a, b, c, d] of hs) {
+    if (a === x && b === x) return high === grow ? d : c;
+    if (b <= x) by = d - b;
+    else if (a >= x) break;
+    else return high ? d : c;
+  }
+  return x + by;
+}
+
+/** The lines that go through a change, where they are after it, and those it touched, by hunk. */
+function through(at, hs) {
+  const [kept, hit] = [[], new Map()];
+  let [k, by] = [0, 0];
+  for (const n of at) {
+    for (; k < hs.length && hs[k][1] <= n; k++) by = hs[k][3] - hs[k][1];
+    if (k === hs.length || hs[k][0] > n) kept.push(n + by);
+    else if (hit.has(hs[k])) hit.get(hs[k]).push(n);
+    else hit.set(hs[k], [n]);
+  }
+  return { kept, hit };
+}
+
+/** `few` in `many`, in order. */
+const within = (few, many) => { let i = 0; for (const l of many) if (i < few.length && l === few[i]) i++; return i === few.length; };
+
+/**
+ * The lines right around a gap that are back: the mark took them out, and the file had none like them just before.
+ * One without a word in it, `}`, could be anybody's.
+ */
+function returned({ out }, before, after, lo, hi) {
+  const back = [];
+  for (let at = Math.max(lo - out.length, 0); at < Math.min(hi + out.length, after.length); at++) {
+    if (/\w/.test(after[at]) && out.includes(after[at]) && !before.includes(after[at])) back.push(at);
+  }
+  return back;
+}
+
+/** Whether a change puts back what the mark took out, all or part of it or with more beside it, where it stood. */
+function putsBack({ lo, hi, out, gap }, [a, b, c, d], before, after) {
+  if (!out.length || c === d) return false;
+  if (!before.length) return gap; // the file was gone, and is there again
+  const put = after.slice(c, d);
+  return a <= hi && b >= lo && (within(put, out) || (gap && within(out, put)));
+}
+
+/**
+ * Take the marks from one version to the next. `mine`: the lane made the change, so what it touches it has
+ * written over; anybody else's change cuts.
+ * @param {Marks} marks
+ * @param {Array<[number, number, number, number]>} hs what `hunks(before, after)` gave
+ * @returns {Marks}
+ */
+export function follow(marks, hs, before, after, mine = false) {
+  if (!hs.length || !marks.size) return marks;
+  return new Map([...marks].map(([key, mark]) => [key, mark && step(mark, hs, before, after, mine)]));
+}
+
+/** @returns {Mark|null} */
+function step(mark, hs, before, after, mine) {
+  const { kept, hit } = through(mark.at, hs);
+  const cuts = [];
+  for (const cut of mark.cuts) {
+    const { lo, hi, text, at, bare } = cut;
+    const undo = text && hs.find(([a, b, c, d]) => (bare ? a === b && a >= lo && a <= hi : a === lo && b === hi) && same(after.slice(c, d), text));
+    const next = { ...cut, lo: edge(hs, lo, false, bare), hi: edge(hs, hi, true, bare) };
+    // The lane writes over it: over all that somebody put there, or over each line they put back into its gap.
+    const over = ([a, b, c, d]) => (bare ? text?.length && a <= hi && b >= lo && within(text, after.slice(c, d)) : (a <= lo && b >= hi)
+      || (mark.gap && a < hi && b > lo && !after.slice(next.lo, next.hi).some((l) => mark.out.includes(l))));
+    if (undo) kept.push(...at.map((n) => undo[2] + n));
+    else if (!mine || !hs.some(over)) cuts.push(next);
+  }
+  let gap = mark.gap;
+  for (const h of hs) {
+    const [a, b, c, d] = h;
+    const lines = hit.get(h);
+    if (!lines && !putsBack(mark, h, before, after)) continue;
+    if (mine) gap = gap && !!lines;
+    else cuts.push({ lo: c, hi: d, text: before.slice(a, b), at: (lines ?? []).map((n) => n - a), bare: c === d });
+  }
+  // A file that is gone holds nobody's work, also not a line taken out of it: only that the lane removed it.
+  if (!mine && !after.length && !cuts.length && !mark.out[0]?.startsWith('\0')) cuts.push({ lo: 0, hi: 0, text: before, at: [], bare: true });
+  if (!kept.length && !gap && !cuts.length) return null;
+  // A line that was gone and is back was put in right between the two.
+  const [lo, hi] = [edge(hs, mark.lo, false, mark.gap), edge(hs, mark.hi, true, mark.gap)].sort((x, y) => x - y);
+  // One block back and the one beside it gone reads as a change of name: all the same, what was taken out is there.
+  const back = gap && !mine && !cuts.length ? returned(mark, before, after, lo, hi) : [];
+  if (back.length) cuts.push({ lo: back[0], hi: back[back.length - 1] + 1, text: [], at: [], bare: false });
+  return { ...mark, at: kept.sort((x, y) => x - y), lo, hi, gap, cuts };
+}
+
+/**
+ * One side's marks before and after a merge with the other. An undo counts for more than nothing once the other
+ * side has what it undoes, and it is not there when the merge left the other side's text as it was.
+ * @param {Side} side @param {Side} other @param {string[]} after
+ */
+function carried({ marks, hs, lines }, other, after) {
+  const counts = [...marks].some(([key, mark]) => !isLive(mark) && stands(other.marks.get(key)));
+  const was = counts ? new Map([...marks].map(([key, mark]) => [key, mark && { ...mark, moot: false }])) : marks;
+  // A file the other side does not have and that changed all the same was renamed: the change came from its old name.
+  const now = new Map(follow(was, hs, lines, after, !other.lines.length));
+  if (counts && same(after, other.lines)) for (const [key, mark] of marks) if (mark?.moot && isLive(now.get(key))) now.set(key, token(true));
+  return { was, now };
+}
+
+/**
+ * The marks after a merge that brought the lane's work to somebody else's line, or a squash or a cherry-pick of
+ * it. `main` and `lane` are the two sides. What the merge changed on main's side is the lane's doing.
+ * @typedef {{marks: Marks, hs: Array<[number, number, number, number]>, lines: string[]}} Side
+ * @param {Side} main @param {Side} lane @param {string[]} after @returns {Marks}
+ */
+export function arrive(main, lane, after) {
+  const out = new Map(follow(main.marks, main.hs, main.lines, after, true));
+  const { was: marks, now: over } = carried(lane, main, after);
+  const none = same(after, main.lines);
+  for (const [key, was] of marks) {
+    const here = main.marks.get(key);
+    let there = over.get(key) ?? null;
+    // Taking it back puts back what main had there, which need not be what the lane had.
+    const h = there?.gap && main.hs.find(([a, b, c, d]) => c === d && a < b && c === there?.lo);
+    if (there && h) there = { ...there, out: main.lines.slice(h[0], h[1]) };
+    if (was === null) out.set(key, null);
+    else if (none && isCut(here)) continue; // a merge that changed nothing on main brought nothing back
+    // What somebody took out of it on the way here is gone from main as well.
+    else if (isCut(was) && isLive(here)) out.set(key, follow(new Map([[key, here]]), main.hs, main.lines, after).get(key) ?? null);
+    else if (!out.has(key) || (isLive(there) && !isLive(out.get(key)))) out.set(key, there);
+  }
+  return out;
+}
+
+/**
+ * The marks after a merge the lane itself made, of main or of a branch of its own. `byHand` says whether it is
+ * anything else than the two sides together: then a line of the lane's that is gone is one the lane dropped.
+ * @param {Side} lane @param {Side} other @param {string[]} after @param {() => boolean} byHand @returns {Marks}
+ */
+export function join(lane, other, after, byHand) {
+  const sides = [[lane, other], [other, lane]].map(([s, to]) => carried(s, to, after));
+  const out = new Map();
+  for (const key of new Set([...lane.marks.keys(), ...other.marks.keys()])) {
+    const known = sides.filter((s) => s.was.has(key));
+    const now = known.map((s) => s.now.get(key) ?? null);
+    const lost = known.findIndex((s) => isCut(s.was.get(key)));
+    out.set(key, now.find((m) => m && !isCut(m)) ?? (lost >= 0 ? now[lost] : byHand() ? null : now[0]));
+  }
+  return out;
 }

@@ -59,7 +59,7 @@ import {
   liveShaVerdict, verifyFormLabel, laneCommitFor, freshBaseFromRevList,
 } from '../lib/close.mjs';
 import { buildPlan, runBuild, resolveNpm } from '../lib/build.mjs';
-import { linesOf, MOVED, net, same, says, stillOpen, takeOut } from '../lib/survival.mjs';
+import { arrive, both, follow, hunks, isCut, isLive, join, linesOf, marksOf, same, stands, takenBack, token, turned } from '../lib/survival.mjs';
 
 // THE WORKSPACE ROOT is the directory holding `_handoffs/` and your repos. It is NEVER the
 // package's own install location, so it comes from $PANDORAS_ROOT or the current directory.
@@ -97,8 +97,11 @@ function rawWrites(out) {
   }
   return found;
 }
-/** What the commits in `range` wrote, newest first. `merges` says what a merge wrote: `-c`, only what it left as neither parent had it. */
-const logWrites = (dir, merges, range) => rawWrites(gitRaw(dir, ['log', ...merges, '--topo-order', '--format=%H', ...RAW, ...range]));
+/** What git answers to `input`, as bytes, or null. */
+function ask(dir, args, input) {
+  const r = spawnSync('git', ['-C', dir, '--no-optional-locks', ...args], { input, maxBuffer: 1024 * 1024 * 1024 });
+  return r.error || r.status !== 0 ? null : r.stdout;
+}
 
 /**
  * Each path's version in one tree. A path the tree does not have is absent from the map. null means git
@@ -122,9 +125,8 @@ function treeVersions(dir, rev, paths) {
 
 // ── WHAT THE LANE OWES ────────────────────────────────────────────────────────────────────────
 //
-// THE RULE. The lane owes main everything its own commits did to each path since OPEN, in every pass, and
-// main has it when, starting from the commit that brought it there, all of it can be taken out of main's
-// head again, and nothing more.
+// THE RULE. Main has the lane's work on a path when git's own record shows the lane's newest work on it
+// arriving there, and no later commit of main's touched the places where it stands.
 //
 //   its own commits   what the branch holds and main does not; and for each commit the branch has been at
 //                     that is on main now, what that commit brought there. Off main's own line that is
@@ -133,24 +135,24 @@ function treeVersions(dir, rev, paths) {
 //                     fast-forward or a rebase onto main moves the branch without making anything. A LAND
 //                     record names a commit the branch was at when the reflog cannot. Commits a rebase or a
 //                     reset left out of the branch count once main has held what they did.
-//   where it landed   the merge that has the lane's commit behind it. A squash or a cherry-pick leaves no
-//                     trace in the graph: it is the commit of main's that some of the lane's work was
-//                     missing before, and none after. That commit's version is known to hold the work.
-//   what they did     the lane's version of a path against the same version without the lane's work, which
-//                     is what main had where the lane last stood on it, with what had landed taken out.
-//   does main have it  take each landing out of main's head (lib/survival.mjs), newest first. MERGED: all of
-//                     it was there, and it is all the lane did. NOT-MERGED: a line it added is missing, one
-//                     it removed is back, or some of it never landed. MAIN-MOVED: somebody else's lines
-//                     stand where it was, or the file is gone. Undoing is work too: what the lane took out
-//                     again after it had landed must be gone from main.
+//   arrival           exact. A merge that has the lane's commit behind it, or a commit of main's own line that
+//                     changed the path (a squash, a rebase or a cherry-pick leaves nothing in the graph), and
+//                     that left the path in a version the lane had, or in the one git's clean merge of the
+//                     lane's commit into the version before it gives. A line that merely is there proves
+//                     nothing: code repeats itself, and the same line belongs to somebody else too.
+//   survival          by position (lib/survival.mjs). The lines the lane wrote, and the gaps where it took
+//                     lines out, are followed from commit to commit. Somebody else's commit that changes one
+//                     of those lines, or puts the old ones back into the gap, took the work back; another that
+//                     undoes exactly that gives it back. Main back at a version it had before the work came
+//                     took it back as well. What the lane changes again itself it supersedes.
 //
-// WHY NOT MERGE THE WORK INTO MAIN AGAIN and see whether main changes. Code repeats itself, and git lines a
-// `}` up with another function's: it puts the same function in twice, without a conflict, in a file that
-// has it. Taking out alone is no proof either, because a deletion that never landed leaves nothing to take
-// out. So it always starts from a version known to hold the work.
+// The same marks are followed through the lane's own commits and the merges it made, so what a pull took out
+// of the branch again is not mistaken for the lane's own change of mind.
 //
-// A path git could not read is UNMEASURED, and the skip names it. When it is the commits that
-// cannot be told apart, `why` says so and the caller records a skip.
+// MERGED: all of it arrived and stands. NOT-MERGED: some never arrived, or the lane has undone work that main
+// still holds. MAIN-MOVED: it arrived, and somebody else has changed it since. UNTOUCHED: nothing to land.
+// UNMEASURED: git could not read the path, and the skip names it. When it is the commits that cannot be told
+// apart, `why` says so and the caller records a skip.
 
 /** Versions as lines, their blobs read from git in batches. `lines` throws for one git could not give. */
 function linesReader(repoDir) {
@@ -161,21 +163,22 @@ function linesReader(repoDir) {
     const blobs = want.filter((v) => v.startsWith('100'));
     for (let i = 0; i < blobs.length; i += 500) {
       const batch = blobs.slice(i, i + 500);
-      const r = spawnSync('git', ['-C', repoDir, 'cat-file', '--batch'], { input: batch.map((v) => `${v.split(' ')[1]}\n`).join(''), maxBuffer: 1024 * 1024 * 1024 });
-      if (r.error || r.status !== 0) continue;
+      const said = ask(repoDir, ['cat-file', '--batch'], batch.map((v) => `${v.split(' ')[1]}\n`).join(''));
+      if (!said) continue;
       let at = 0;
       for (const v of batch) {
-        const head = r.stdout.indexOf(10, at) + 1;
-        const size = / blob (\d+)$/.exec(r.stdout.toString('latin1', at, head - 1))?.[1];
+        const head = said.indexOf(10, at) + 1;
+        const size = / blob (\d+)$/.exec(said.toString('latin1', at, head - 1))?.[1];
         at = head;
         if (size === undefined) continue;
         at += Number(size);
-        known.set(v, linesOf(v, r.stdout.toString('latin1', head, at))); // latin1, so that every byte survives
+        known.set(v, linesOf(v, said.toString('latin1', head, at))); // latin1, so that every byte survives
         at++;
       }
     }
   };
-  return { load, lines(v) { load([v]); const l = known.get(v); if (!l) throw new Error(`git could not read ${v}`); return l; } };
+  const lines = (v) => { load([v]); const l = known.get(v); if (!l) throw new Error(`git could not read ${v}`); return l; };
+  return { load, lines };
 }
 
 const MAIN = '(?:refs\\/(?:heads|remotes)\\/)?(?:origin\\/)?main';
@@ -268,7 +271,9 @@ function laneChanges({ repoDir, rec, tip, base, BASE, baseSha }) {
 
   // ---- what each commit left
   const written = new Map(); // commit -> when it was written, and its subject: what a rebase keeps
-  const graph = new Map(lines(['log', '--format=%H%x09%P%x09%at %s', '--ignore-missing', tip, ...named, ...left, ...since])?.map((l) => {
+  const bases = rec.base ? [] : [base, ...landings.map((l) => git(repoDir, ['merge-base', `${l.merge}^1`, l.src]))].filter((c) => c !== null);
+  const floor = rec.base ? since : [`^${git(repoDir, ['merge-base', '--octopus', ...bases]) ?? base}`];
+  const graph = new Map(lines(['log', '--topo-order', '--format=%H%x09%P%x09%at %s', '--ignore-missing', baseSha, tip, ...named, ...left, ...floor])?.map((l) => {
     const [c, parents, ...stamp] = l.split('\t');
     written.set(c, stamp.join('\t'));
     return [c, parents.split(' ').filter(Boolean)];
@@ -298,12 +303,10 @@ function laneChanges({ repoDir, rec, tip, base, BASE, baseSha }) {
     }
     return { mine, on };
   });
-  const wrote = history.length ? logWrites(repoDir, ['-c'], [tip, ...named, ...left, ...since, '--ignore-missing']) : [];
+  const wrote = history.length ? rawWrites(gitRaw(repoDir, ['log', '-c', '--topo-order', '--format=%H', ...RAW, tip, ...named, ...left, ...since, '--ignore-missing'])) : [];
   const heads = [...new Set([tip, ...landings.map((l) => l.src)])].filter((c) => lanes.has(c));
   const nets = heads.map((c) => { const { on } = upTo(c); return on ? rawWrites(gitRaw(repoDir, ['diff', ...RAW, on, c])) : []; });
-  // Every write along the first parents, a merge's against its first: what a commit left is what the last of these left.
-  const steps = history.length ? logWrites(repoDir, ['-m', '--first-parent'], [tip, ...landings.map((l) => l.src), ...named, ...left, ...since, '--ignore-missing']) : [];
-  if (!wrote || !steps || nets.includes(null)) return unread;
+  if (!wrote || nets.includes(null)) return unread;
   const by = new Map(); // path -> the lane's commits that wrote it
   for (const w of [...wrote, ...nets.flatMap((n, i) => n.map((w) => ({ ...w, commit: heads[i] })))]) {
     if (lanes.has(w.commit) && !(by.get(w.path)?.includes(w.commit))) by.set(w.path, [...(by.get(w.path) ?? []), w.commit]);
@@ -315,182 +318,190 @@ function laneChanges({ repoDir, rec, tip, base, BASE, baseSha }) {
     const added = rawWrites(gitRaw(repoDir, ['diff', ...RAW, `${merge}^1`, merge]))?.filter((w) => !by.has(w.path));
     const had = added && treeVersions(repoDir, src, added.map((w) => w.path));
     if (!had) return unread;
-    extra.push(...added.filter((w) => w.after !== (had.get(w.path) ?? '')));
+    extra.push(...added.filter((w) => w.after !== (had.get(w.path) ?? '')).map((w) => ({ path: w.path, commit: merge })));
   }
-  const all = [...by.keys(), ...extra.map((w) => w.path)];
+  const all = [...new Set([...by.keys(), ...extra.map((w) => w.path)])];
+
+  // ---- does main have it
+  const parents = (c) => graph.get(c) ?? [];
+  // What every commit since OPEN left in place of its first parent's version.
+  const wanted = new Set(all);
+  const writes = new Map(); // commit -> path -> its version
+  const versions = new Map(); // path -> every version it has had
+  const said = all.length ? ask(repoDir, ['diff-tree', '--stdin', '--root', '-r', ...RAW], [...graph].map(([c, [first = '']]) => `${c} ${first}\n`).join('')) : '';
+  if (said === null) return unread;
+  for (const { commit, path, before, after } of rawWrites(said.toString()) ?? []) {
+    if (!wanted.has(path)) continue;
+    if (!writes.has(commit)) writes.set(commit, new Map());
+    writes.get(commit).set(path, after);
+    if (!versions.has(path)) versions.set(path, new Set());
+    versions.get(path).add(before[0]).add(after);
+  }
   const trees = memo((rev) => treeVersions(repoDir, rev, all));
-  const stepped = new Map();
-  for (const { commit, path, after } of steps) { if (!stepped.has(commit)) stepped.set(commit, new Map()); stepped.get(commit).set(path, after); }
-  const versionAt = (rev, path) => {
-    let at = rev;
-    while (lanes.has(at) && stepped.has(at) && !stepped.get(at).has(path) && graph.get(at)?.length) at = graph.get(at)[0];
-    const v = lanes.has(at) ? stepped.get(at)?.get(path) : undefined;
-    if (v !== undefined) return v;
-    const tree = trees(at);
+  const versionIn = (rev, path) => {
+    const tree = trees(rev);
     if (!tree) throw new Error('git could not list a tree');
     return tree.get(path) ?? '';
   };
+  /** How recent a commit of main's own line each commit has behind it: its number, counted from main's head. */
+  const behind = new Map();
+  for (const c of [...graph.keys()].reverse()) behind.set(c, line.get(c) ?? Math.min(Infinity, ...parents(c).map((p) => behind.get(p) ?? Infinity)));
+  /**
+   * The tree git's own merge of two commits gives, and what did not come out clean. Null when this git cannot say.
+   * It moves nothing: what it writes are loose objects that nothing refers to, which git sweeps up in its own time.
+   */
+  const merges = memo((pair) => {
+    const [ours, theirs, from] = pair.split(' ');
+    const r = spawnSync('git', ['-C', repoDir, 'merge-tree', '--write-tree', '--name-only', '--no-messages', '-z', ...(from ? [`--merge-base=${from}`] : []), ours, theirs], { encoding: 'utf8', maxBuffer: 256 * 1024 * 1024 });
+    const [tree, ...conflicts] = r.status === 0 || r.status === 1 ? r.stdout.split('\0') : [];
+    return /^[0-9a-f]{40,64}$/.test(tree ?? '') ? { tree, conflicts: new Set(conflicts) } : null;
+  });
 
-  // ---- does main have it
+  const forks = memo((pair) => git(repoDir, ['merge-base', ...pair.split(' ')]));
   const reader = linesReader(repoDir);
-  const onLine = history.length ? logWrites(repoDir, ['-m', '--first-parent'], [baseSha, ...(rec.base ? since : [`^${base}`])]) : [];
-  if (!onLine) return unread;
-  const arrived = Map.groupBy(onLine.reverse(), (w) => w.path);
-  const within = memo((pair) => inside(...pair.split(' ')));
-  /** Whether main's commit `on` came after this landing. */
-  const after = (l, on) => (line.has(on) && line.has(l.merge) ? line.get(on) <= line.get(l.merge) : within(`${l.merge} ${on}`) || (l.src !== l.merge && within(`${l.src} ${on}`)));
+  /** Where the lane's work on one path stands at any commit. */
+  const follower = (path) => {
+    const { lines } = reader;
+    const between = memo((pair) => { const [a, b] = pair.split('\n').map(lines); return hunks(a, b); });
+    // Always worked out in the same direction, so that undoing a change is exactly its opposite.
+    const diff = (a, b) => (a <= b ? between(`${a}\n${b}`) : turned(between(`${b}\n${a}`)));
+    const side = (from, v) => ({ marks: from.marks, hs: diff(from.v, v), lines: lines(from.v) });
+    // Something of the lane's that stands in `from` and not in `to`.
+    const news = (from, to) => [...from.marks].some(([key, mark]) => isLive(mark) && (!to.marks.has(key) || isCut(to.marks.get(key))));
+    const known = new Map();
+    const seen = new Map(); // each version the path has had so far -> the marks it had with it last
+    const steps = history.filter((c) => writes.get(c)?.has(path));
+
+    /** The path at one commit: its version, and the marks of the lane's work in it. */
+    const at = (rev) => {
+      const todo = [];
+      let c = rev;
+      for (; c && graph.has(c) && !known.has(c); [c] = parents(c)) todo.push(c);
+      let now = c ? known.get(c) ?? { v: versionIn(c, path), marks: new Map() } : { v: '', marks: new Map() };
+      for (const c of todo.reverse()) {
+        now = after(c, now);
+        known.set(c, now);
+        seen.set(now.v, now.marks);
+      }
+      return now;
+    };
+    /** Whether `v` is what the changes of two commits since `from` make together, line by line or by git's own merge. */
+    const together = (v, ours, theirs, from, pick = false) => {
+      const [base, a, b] = [from ? at(from).v : '', at(ours).v, at(theirs).v];
+      const made = both(lines(base), lines(a), diff(base, a), lines(b), diff(base, b));
+      // Where the two readings differ, git put a change next to a line that only looks like the one it was made beside.
+      if (made && (base || same(made, lines(v)))) return same(made, lines(v));
+      const tree = merges([ours, theirs, ...(pick ? [from] : [])].join(' '));
+      return tree !== null && !tree.conflicts.has(path) && versionIn(tree.tree, path) === v;
+    };
+    const merged = (c, v) => { const [one, two] = parents(c); return together(v, one, two, forks(`${one} ${two}`)); };
+    /** The marks from when the path last was in this version, before a commit of the lane's put it there again. */
+    const before = (c, v) => {
+      const { on } = upTo(c);
+      for (let [p] = parents(c); lanes.has(p); [p] = parents(p)) if (at(p).v === v) return at(p).marks;
+      return on && at(on).v === v ? at(on).marks : null;
+    };
+    const after = (c, one) => {
+      const v = writes.get(c)?.get(path) ?? one.v;
+      const others = parents(c).slice(1).map(at);
+      const mine = lanes.has(c) || extra.some((w) => w.path === path && w.commit === c);
+      if (v === one.v && others.every((o) => o.v === v && !o.marks.size)) return one;
+      const put = (marks) => new Map([...marks, ...marksOf(diff(one.v, v), lines(one.v)).map((m, i) => /** @type {[string, any]} */ ([`${c} ${i}`, m]))]);
+      if (mine && (!others.length || !lanes.has(c))) {
+        const marks = put(follow(one.marks, diff(one.v, v), lines(one.v), lines(v), true));
+        const back = lanes.has(c) ? before(c, v) : null;
+        // Back to how the lane had it before, or main where the lane stands: nothing was done since, and what was lost by then still is.
+        return { v, marks: back ? new Map([...marks].map(([key, mark]) => [key, back.get(key) ?? (mark && { ...mark, moot: !line.has(c) })])) : marks };
+      }
+      if (mine) {
+        const byGit = memo(() => merged(c, v));
+        let marks = one.marks;
+        for (const o of others) marks = join({ ...side(one, v), marks }, side(o, v), lines(v), () => !byGit(''));
+        // A line neither side had is the lane's own: its hand, or its change under the name main gave the file.
+        if (v !== one.v && others.every((o) => o.v !== v)) {
+          const fresh = marksOf(diff(one.v, v), lines(one.v)).flatMap((m) => m.at).filter((n) => others.every((o) => diff(o.v, v).some(([, , c, d]) => n >= c && n < d)));
+          if (fresh.length) marks = new Map([...marks, [`${c} 0`, { ...token(), at: fresh }]]);
+        }
+        return { v, marks };
+      }
+      // Somebody else's commit: it brings the lane's work, or it is one more edit.
+      let brought = others.filter((o) => news(o, one));
+      const joined = brought.length > 0;
+      if (!joined && line.has(c) && v !== one.v) brought = squash(c, one, v);
+      let marks = /** @type {Map<string, any>} */ (new Map());
+      const came = !joined || brought.some((o) => o.v === v) || merged(c, v);
+      if (came) for (const o of brought) for (const [key, mark] of arrive(side(one, v), side(o, v), lines(v))) {
+        // Where the lane took out itself what main had lost, nothing is missing any more.
+        if (o === brought[0] || (mark ? !o.marks.get(key)?.moot : isCut(marks.get(key)))) marks.set(key, mark);
+      }
+      if (!came || !brought.length) {
+        marks = new Map(follow(one.marks, diff(one.v, v), lines(one.v), lines(v)));
+        // Main back to a version it had: so is the lane's work in it, and what has come since is gone.
+        const back = line.has(c) && v !== one.v && !brought.length && seen.get(v);
+        if (back) for (const [key, mark] of marks) if (isLive(mark)) marks.set(key, back.has(key) ? back.get(key) : takenBack(mark));
+      }
+      if (!came) for (const o of brought) for (const [key, mark] of o.marks) if (!marks.has(key)) marks.set(key, mark && token(true));
+      // What was lost on the way here is lost here too.
+      for (const o of others) for (const [key, mark] of follow(o.marks, diff(o.v, v), lines(o.v), lines(v))) if (!marks.has(key)) marks.set(key, mark);
+      return { v, marks };
+    };
+    /** The lane's commits that main's commit `c` is a squash, a rebase or a cherry-pick of, as far as this path goes. */
+    const squash = (c, one, v) => {
+      // Main going back to something of which it already has the rebased copy brings nothing.
+      const here = new Set([...one.marks.keys()].map((key) => key.split(' ')[0]));
+      const copied = (s, i) => steps.slice(0, i).some((x) => here.has(x) && written.get(x) === written.get(s));
+      const fits = steps.filter((s, i) => (behind.get(s) ?? Infinity) > (line.get(c) ?? 0) && !copied(s, i)).map((commit) => ({ commit, o: at(commit) })).filter(({ o }) => news(o, one));
+      const [first] = parents(c);
+      const change = diff(one.v, v);
+      const found = fits.find(({ o }) => o.v === v) ?? fits.find(({ commit, o }) => {
+        // It can only be one when the lane has what it put there: this saves asking git.
+        const had = new Set(lines(o.v));
+        if (one.v && !change.every(([, , c, d]) => lines(v).slice(c, d).every((l) => had.has(l)))) return false;
+        if (together(v, first, commit, forks(`${first} ${commit}`))) return true;
+        // Picked one by one, a commit brings its own change alone.
+        const [prior] = parents(commit);
+        return prior !== undefined && together(v, first, commit, prior, true);
+      });
+      // Of several with that version the oldest says what came. A rebased copy has marks of its own to add; an undo that
+      // only led back to this version came later.
+      return found ? fits.map(({ o }) => o).filter((o) => o.v === found.o.v).reverse() : [];
+    };
+    return at;
+  };
 
   /** The lane's commits that count for a path, newest first: its own, and what a landing left out of the branch, unless a rebase copied it. */
-  const countable = (path, landed) => {
+  const countable = (path, marks = new Map()) => {
+    const arrived = new Set([...marks.keys()].map((key) => key.split(' ')[0]));
     const of = new Set(by.get(path));
     const kept = new Set([...of].filter((c) => own.has(c)).map((c) => written.get(c)));
-    return history.filter((c) => of.has(c) && (own.has(c) || (!kept.has(written.get(c)) && landed.some((l) => l.work && upTo(l.src).mine.has(c)))));
+    return history.filter((c) => of.has(c) && (own.has(c) || (!kept.has(written.get(c)) && arrived.has(c))));
   };
-  /** One path: the lane's work on it as each commit had it, where it landed, and what is left of it on main. */
-  const measure = (path) => {
-    const landed = landings.map((l) => ({ ...l, work: null }));
-    const read = (rev) => reader.lines(versionAt(rev, path));
-    /** Main's version at `on` with every landing before it taken out, and what of them it had lost. */
-    const without = memo((on) => {
-      let bare = on ? read(on) : [];
-      const [lost, seen] = [[], []];
-      for (const l of on ? landed.filter((l) => after(l, on)).sort((a, b) => line.get(a.merge) - line.get(b.merge)) : []) {
-        if (seen.some((s) => covers(s.src, l))) continue;
-        seen.push(l);
-        const work = l.work ?? workAt(l.src);
-        const r = takeOut(work.held, work.bare, bare);
-        bare = r.left;
-        // What an earlier landing lost can be back on main since.
-        for (const o of work.lost) { const again = takeOut(o.held, o.bare, bare); if (again.gaps.length) lost.push(o); else bare = again.left; }
-        if (r.gaps.length) lost.push({ held: work.held, bare: work.bare, gaps: r.gaps });
-      }
-      return { bare, lost };
-    });
-    /** The lane's version at `c`, the same without the lane's work, and what main lost of it that the lane has not put back. */
-    const workAt = memo((c) => {
-      const { on } = upTo(c);
-      const { bare, lost } = without(on);
-      return { held: read(c), bare, lost: lost.map((o) => ({ ...o, gaps: stillOpen(o.gaps, takeOut(o.held, o.bare, read(c)).gaps) })).filter((o) => o.gaps.length) };
-    });
-    /** Whether the lane's commit `c` stands on this landing, or on the commits it landed, or on rebased copies of them. */
-    const covers = (c, l) => {
-      const { mine, on } = upTo(c);
-      if (mine.has(l.src) || (on && after(l, on))) return true;
-      const stamps = new Set(by.get(path)?.filter((x) => mine.has(x)).map((x) => written.get(x)));
-      return [...upTo(l.src).mine].every((x) => !by.get(path)?.includes(x) || (graph.get(x)?.length ?? 0) > 1 || stamps.has(written.get(x)));
-    };
-
-    // A squash or a rebase on the host leaves no trace in the graph: it is the commit of main's that something
-    // was missing before, and nothing after. That is the work, or the one step a commit took, when it undid
-    // work that is there. Of several commits it is the first that has main's very version, or else the one
-    // whose work it brought most of.
-    const overlap = (held, bare, came) => {
-      const did = net(held, bare);
-      if (!did.size) return came.size || same(held, bare) ? 0 : 1;
-      return [...did].reduce((n, [l, k]) => n + Math.max(0, Math.min(Math.abs(k), Math.sign(k) * (came.get(l) ?? 0))), 0);
-    };
-    let waiting = history.filter((c) => stepped.get(c)?.has(path)).reverse().sort((a, b) => Number(own.has(b)) - Number(own.has(a)));
-    for (const w of waiting.length ? arrived.get(path) ?? [] : []) {
-      if (landings.some((l) => l.merge === w.commit)) continue; // what that one brought is known
-      const [before, now] = [reader.lines(w.before[0]), reader.lines(w.after)];
-      const came = net(now, before);
-      const fits = waiting.filter((c) => {
-        const { on } = upTo(c);
-        return !landings.some((l) => line.get(l.merge) >= line.get(w.commit) && upTo(l.src).mine.has(c))
-          && !(on && (line.has(on) ? line.get(on) <= line.get(w.commit) : within(`${w.commit} ${on}`)));
-      }).map((c) => {
-        const { held, bare } = workAt(c);
-        const [parent, second] = graph.get(c) ?? [];
-        const steps = [bare, ...(parent && !second ? [read(parent)] : [])].map((from) => ({ from, n: overlap(held, from, came) }));
-        return { c, held, bare, steps, exact: versionAt(c, path) === w.after };
-      }).filter(({ steps, exact }) => exact || steps.some((s) => s.n))
-        .sort((a, b) => Number(b.exact) - Number(a.exact) || (a.exact ? 0 : b.steps[0].n - a.steps[0].n || (b.steps[1]?.n ?? 0) - (a.steps[1]?.n ?? 0)));
-      const { c } = fits.find(({ exact, held, bare, steps }) => exact || (!takeOut(held, bare, now).gaps.length
-        && steps.some(({ from, n }) => n && takeOut(held, from, before).gaps.length && !takeOut(held, from, now).gaps.length))) ?? {};
-      if (!c) continue;
-      const { held, bare, lost } = workAt(c);
-      landed.push({ src: c, merge: w.commit, work: { held: now, bare: takeOut(held, bare, now).left, lost } });
-      waiting = waiting.filter((x) => !upTo(c).mine.has(x));
-    }
-
-    // A change that had landed and that the lane's own hand then took out again must not be back, whichever
-    // merge put it back, unless the lane has since changed those lines once more.
-    const commits = countable(path, landed);
-    const brought = landed.map((l) => { const { held, bare } = l.work ?? workAt(l.src); return { l, lines: net(held, bare) }; });
-    let undone = [];
-    const main = without(baseSha);
-    const mine = lanes.has(tip) ? workAt(tip) : { held: read(tip), ...without(tip) };
-    const missing = new Map([...main.lost, ...mine.lost].flatMap((o) => o.gaps.map((gap) => [gap, { of: o, made: 0, undone: 0 }])));
-    for (const c of commits.toReversed()) {
-      const [parent, second] = graph.get(c) ?? [];
-      const before = brought.filter(({ l }) => l.src !== c && covers(c, l));
-      if (!parent || second || (!before.length && !undone.length && !missing.size)) continue;
-      const [held, bare] = [read(c), read(parent)];
-      const did = net(held, bare);
-      // What main lost and the lane's own hand took out as often as it put it in is not missing.
-      for (const [gap, times] of missing) {
-        const saying = [...gap.lost.keys()].some(says) ? says : () => true;
-        const [had, has] = [bare, held].map((v) => !takeOut(times.of.held, times.of.bare, v).gaps.some((g) => g.lost.has(MOVED) || [...gap.lost].every(([l, k]) => !saying(l) || k * (g.lost.get(l) ?? 0) > 0)));
-        if (has && !had) times.made++;
-        else if (had && !has && [...gap.lost].every(([l, k]) => !saying(l) || k * (did.get(l) ?? 0) < 0)) times.undone++;
-      }
-      undone = undone.filter((u) => !u.telling.some((l) => u.lines.get(l) * (did.get(l) ?? 0) < 0));
-      const lines = new Map([...did].filter(([y, k]) => before.some((b) => k * (b.lines.get(y) ?? 0) < 0)));
-      const [a, b] = [net(held, []), net(bare, [])];
-      const [saying, once] = [[...lines.keys()].filter(says), (l) => (a.get(l) ?? 0) + (b.get(l) ?? 0) === 1];
-      if (lines.size) undone.push({ held, bare, lines, telling: saying.some(once) ? saying.filter(once) : saying });
-    }
-    const back = undone.some((u) => takeOut(u.held, u.bare, read(baseSha)).gaps.some((gap) => [...gap.lost.keys()].some((l) => l === MOVED || u.lines.has(l))));
-    const open = (work) => work.lost.flatMap((o) => o.gaps).filter((gap) => {
-      const { made, undone } = missing.get(gap) ?? { made: 1, undone: 0 };
-      return undone < Math.max(made, 1);
-    });
-    const others = landed.filter((l) => (lanes.has(tip) ? !covers(tip, l) : !after(l, tip)));
-    const owed = [mine, ...others.map((l) => l.work ?? workAt(l.src))].flatMap((w) => [net(w.held, w.bare), ...open(w).map((gap) => gap.lost)]);
-    // Lines that only changed places leave no count behind, so what no landing brought is looked for itself.
-    const loose = commits.some((c) => !landed.some((l) => upTo(l.src).mine.has(c)));
-    const late = loose ? takeOut(mine.held, mine.bare, read(baseSha)).gaps : [];
-    return { bare: main.bare, lost: [...open(main), ...late], mine, landed, owed, commits, back };
-  };
-
-  const now = memo((path) => versionAt(baseSha, path));
-  const sum = (maps) => { const n = new Map(); for (const m of maps) for (const [l, k] of m) { n.set(l, (n.get(l) ?? 0) + k); if (!n.get(l)) n.delete(l); } return n; };
-  /** Somebody else's lines stand where the work was, or the file is gone; or main never had it, or has it as the lane first left it. */
-  const gone = (path, commits, work, gaps = takeOut(work.held, work.bare, reader.lines(now(path))).gaps) =>
-    !commits.some((c) => versionAt(c, path) === now(path)) && ((!now(path) && work.bare.length) || gaps.some((gap) => gap.instead.some((l) => !gap.lost.has(l)))) ? 'MAIN-MOVED' : 'NOT-MERGED';
   const work = new Map(); // path -> the lane's commits that count
   const paths = [];
-  const usual = [baseSha, ...heads.flatMap((c) => [c, upTo(c).on])].filter((c) => c !== null);
-  try {
-    reader.load(all.flatMap((path) => usual.map((c) => versionAt(c, path))));
-    reader.load([...by.keys()].filter((path) => arrived.has(path)).flatMap((path) => {
-      const waiting = history.filter((c) => stepped.get(c)?.has(path));
-      return waiting.length ? [...waiting.flatMap((c) => [c, upTo(c).on]).filter((c) => c !== null).map((c) => versionAt(c, path)), ...(arrived.get(path) ?? []).flatMap((w) => [w.before[0], w.after])] : [];
-    }));
-  } catch { return unread; }
-  for (const path of by.keys()) {
+  for (const path of all) {
     try {
       // A name that is not UTF-8 cannot be handed back to git from here, so it was not looked up.
       if (path.includes('\ufffd')) throw new Error('not looked up');
-      const { bare, lost, mine, landed, owed, commits, back } = measure(path);
-      if (!commits.length) continue;
-      work.set(path, commits);
-      const [has, due] = [net(reader.lines(now(path)), bare), sum(owed)];
-      const newest = landed.toSorted((a, b) => line.get(a.merge) - line.get(b.merge))[0];
-      const none = !back && !due.size && !has.size && same(mine.held, mine.bare) && same(reader.lines(now(path)), bare);
-      const all = !back && !lost.length && has.size === due.size && [...due].every(([l, k]) => has.get(l) === k);
-      paths.push({ path, verdict: none ? 'UNTOUCHED' : all ? 'MERGED' : gone(path, commits, mine, lost.length ? lost : undefined), beside: newest && versionAt(newest.src, path) !== now(path) });
+      const [theirs, ours] = [versionIn(baseSha, path), versionIn(tip, path)];
+      reader.load([...(versions.get(path) ?? []), theirs, ours]);
+      const at = follower(path);
+      const [main, lane] = [at(baseSha), at(tip)];
+      const commits = countable(path, main.marks);
+      const counts = new Set(by.has(path) ? commits : extra.map((w) => w.commit));
+      if (!counts.size) continue;
+      if (by.has(path)) work.set(path, commits);
+      const marks = [...new Set([...main.marks.keys(), ...lane.marks.keys()])].filter((key) => counts.has(key.split(' ')[0]));
+      const lost = marks.map((key) => main.marks.get(key)).filter((m) => isCut(m) && !m.moot);
+      const owed = marks.some((key) => {
+        const [here, there] = [main.marks.get(key), lane.marks.get(key)];
+        return main.marks.has(key) ? there === null && stands(here) : there && !there.moot;
+      });
+      const none = !owed && !marks.some((key) => main.marks.has(key));
+      paths.push({ path, verdict: none ? 'UNTOUCHED' : owed || lost.some((m) => m.cuts.some((cut) => !cut.text)) ? 'NOT-MERGED' : lost.length ? 'MAIN-MOVED' : 'MERGED', beside: !commits.some((c) => writes.get(c)?.get(path) === theirs) });
     } catch {
-      if (!countable(path, []).length) continue;
-      work.set(path, countable(path, []));
+      if (by.has(path)) { if (!countable(path).length) continue; work.set(path, countable(path)); }
       paths.push({ path, verdict: 'UNMEASURED' });
     }
-  }
-  for (const { path, before, after } of extra) {
-    try {
-      const work = { held: reader.lines(after), bare: reader.lines(before[0]) };
-      paths.push({ path, verdict: takeOut(work.held, work.bare, reader.lines(now(path))).gaps.length ? gone(path, [], work) : 'MERGED', beside: after !== now(path) });
-    } catch { paths.push({ path, verdict: 'UNMEASURED' }); }
   }
 
   // ---- which pass, and what the LAND record leaves out
@@ -561,7 +572,7 @@ function uncommittedPaths(dir, scope) {
 //
 // CONTENT, NOT ANCESTRY. `git branch --merged` answers a question about graph shape, and the graph
 // can say merged while a later commit on main has reverted or overwritten the lane's bytes. So
-// the lane's work on every path is looked for in main's version, line by line.
+// the lane's work on every path is followed from the commit that brought it to main up to main's head.
 //
 // THE GRAPH IS NOT ASKED EVEN WHEN IT LOOKS OBVIOUS. Once a branch is merged its merge base is its own
 // tip and the diff is empty. That used to read "its content landed", so a lane reverted on main a

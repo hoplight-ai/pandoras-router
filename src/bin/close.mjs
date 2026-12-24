@@ -345,37 +345,37 @@ function laneChanges({ repoDir, rec, tip, base, BASE, baseSha }) {
     }).filter((w) => w.before !== w.after);
   };
   const byCommit = Map.groupBy(wrote, (w) => w.commit);
-  const byStamp = Map.groupBy(own, (c) => written.get(c));
-  /** Whether the lane's own history still holds this write, in the copy a rebase or an amend made of its commit. */
-  const copied = (commit, path) => (byStamp.get(written.get(commit)) ?? []).some((c) => byCommit.get(c)?.some((w) => w.path === path) && !inside(c, commit));
+  let theirs = null; // every version main has held
+  const writes = [];
+  for (const commit of history) {
+    const made = graph.get(commit).length > 1 ? settled(commit) : (byCommit.get(commit) ?? []).map((w) => ({ ...w, before: w.before[0] }));
+    if (!own.has(commit)) theirs ??= logWrites(repoDir, [baseSha, ...since]);
+    if (!made || (!own.has(commit) && !theirs)) return unread;
+    // What the branch has left out counts only when main has held it.
+    writes.push(...made.filter((w) => own.has(commit) || theirs.some((t) => t.path === w.path && merge3(w.before, t.after, w.after) === t.after)));
+  }
+  /** Whether a rebase or an amend made a copy of this write that the branch still holds, or left out later. */
+  const copied = (w, i) => !own.has(w.commit) && writes.some((c, k) => c.path === w.path && (own.has(c.commit) || k > i)
+    && written.get(c.commit) === written.get(w.commit) && !inside(c.commit, w.commit) && !inside(w.commit, c.commit));
   const copies = new Map(); // path -> what those writes left there, since main may hold either
   /** @type {Map<string, {steps: string[], last: string, sure: boolean, commits: string[], run: {found: string, on: string, after: string}|null}>} */
   const work = new Map();
-  let theirs = null; // every version of these paths main has held
-  for (const commit of history) {
-    const writes = graph.get(commit).length > 1 ? settled(commit) : (byCommit.get(commit) ?? []).map((w) => ({ ...w, before: w.before[0] }));
-    if (!writes) return unread;
-    for (const { path, before, after } of writes) {
-      if (!own.has(commit)) {
-        theirs ??= logWrites(repoDir, [baseSha, ...since]);
-        if (!theirs) return unread;
-        if (!theirs.some((w) => w.path === path && merge3(before, w.after, after) === w.after)) continue;
-        if (copied(commit, path)) { copies.set(path, [...(copies.get(path) ?? []), after]); continue; }
-      }
-      const w = work.get(path) ?? { steps: [before], last: before, sure: true, commits: [], run: null };
-      const [from, last] = [w.steps[0], w.last];
-      // Writes that follow straight on from one another count as one, by what they came to together: a pass
-      // that changed a file and changed it back did nothing, and undid nothing an earlier pass did.
-      const run = w.run?.after === before ? { ...w.run, after } : { found: before, on: last, after };
-      // Or, when somebody else changed the file and the lane then wrote over that, what the lane made of it.
-      const next = merge3(run.found, run.on, after, true) ?? (merge3(from, run.found, run.on) === run.found ? after : null);
-      w.sure &&= next !== null;
-      w.run = run;
-      w.last = next ?? after;
-      w.steps.push(w.last);
-      w.commits.push(commit);
-      work.set(path, w);
-    }
+  for (const [i, write] of writes.entries()) {
+    const { commit, path, before, after } = write;
+    if (copied(write, i)) { copies.set(path, [...(copies.get(path) ?? []), after]); continue; }
+    const w = work.get(path) ?? { steps: [before], last: before, sure: true, commits: [], run: null };
+    const [from, last] = [w.steps[0], w.last];
+    // Writes that follow straight on from one another count as one, by what they came to together: a pass
+    // that changed a file and changed it back did nothing, and undid nothing an earlier pass did.
+    const run = w.run?.after === before ? { ...w.run, after } : { found: before, on: last, after };
+    // Or, when somebody else changed the file and the lane then wrote over that, what the lane made of it.
+    const next = merge3(run.found, run.on, after, true) ?? (merge3(from, run.found, run.on) === run.found ? after : null);
+    w.sure &&= next !== null;
+    w.run = run;
+    w.last = next ?? after;
+    w.steps.push(w.last);
+    w.commits.push(commit);
+    work.set(path, w);
   }
   // A file only the landing itself changed is on main because of it.
   const extra = new Map();

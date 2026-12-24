@@ -1537,6 +1537,121 @@ T('RED-PROOF merged: a ruler as long as a conflict marker, or a last line with n
   });
 });
 
+// The same functions and blocks again and again: `}`, a blank line and `return r;` say nothing about which
+// function they close, so putting work into a file a second time can put it there twice.
+const fnOf = (name, more = '') => `function ${name}(x) {\n  const r = ${name}Impl(x);${more}\n  return r;\n}\n`;
+const blockOf = (name, more = '') => `  "${name}": {\n    "url": "/${name}${more}",\n    "on": true\n  }`;
+/** Three files the lane changes, each beside what the neighbour changes: a function added, one deleted, a JSON block added. */
+const code = (lane, neighbour) => {
+  const save = neighbour ? ' // checked' : '';
+  return {
+    'app/add.js': [fnOf('load'), fnOf('save', save), ...(lane ? [fnOf('count')] : []), fnOf('drop'), fnOf('list')].join('\n'),
+    'app/del.js': [fnOf('load'), fnOf('save', save), ...(lane ? [] : [fnOf('drop')]), fnOf('list')].join('\n'),
+    'app/block.json': `{\n${[blockOf('load'), blockOf('save', neighbour ? '/v2' : ''), ...(lane ? [blockOf('count')] : []), blockOf('drop')].join(',\n')}\n}\n`,
+  };
+};
+const writeCode = (dir, files, msg) => { for (const [rel, text] of Object.entries(files)) write(dir, rel, text); return commit(dir, msg); };
+const inCode = (fn) => routed((o) => {
+  writeCode(o.repo, code(false, false), 'some code');
+  const h = host(o);
+  const clone = path.join(o.ws, 'host');
+  o.open();
+  const reset = () => { g(o.tree, ['fetch', '-q', 'origin']); g(o.tree, ['reset', '-q', '--hard', 'origin/main']); };
+  const pull = (...how) => g(o.tree, ['pull', '-q', ...(how.length ? how : ['--no-rebase', '--no-edit']), 'origin', 'main']);
+  fn(o, {
+    ...h, reset, pull,
+    lane() { writeCode(o.tree, code(true, false), 'the lane'); },
+    neighbour(landed) { g(clone, ['pull', '-q', '--ff-only']); writeCode(clone, code(landed, true), 'a neighbour'); g(clone, ['push', '-q', 'origin', 'main']); },
+    land() { g(o.repo, ['pull', '-q', '--ff-only']); o.must('land', 'docs2'); g(o.repo, ['push', '-q', 'origin', 'main']); },
+    /** Main holds the lane's work and the neighbour's, byte for byte. */
+    both(why) { g(clone, ['pull', '-q', '--ff-only']); for (const [rel, text] of Object.entries(code(true, true))) assert.equal(fs.readFileSync(path.join(clone, ...rel.split('/')), 'utf8'), text, `premise: ${why}: ${rel}`); },
+  });
+});
+
+T('RED-PROOF merged: a function or a block the lane added or deleted is on main when somebody changed the one beside it', () => {
+  /** @type {Record<string, (o: any, h: any) => void>} */
+  const flows = {
+    'pulled, then landed': (o, h) => { h.neighbour(false); h.pull(); h.land(); },
+    'merged by the host': (o, h) => { h.neighbour(false); h.pr(o.branch); },
+    'pulled, then squashed': (o, h) => { h.neighbour(false); h.pull(); h.squash(o.branch); },
+    'squashed by the host': (o, h) => { h.neighbour(false); h.squash(o.branch); },
+    'landed before the neighbour': (o, h) => { h.land(); h.neighbour(true); },
+    'squashed, then rebased': (o, h) => { h.neighbour(false); h.squash(o.branch); try { h.pull('--rebase'); } catch { g(o.tree, ['rebase', '--skip']); } }, // its one commit is there already
+    'squashed, then reset onto main': (o, h) => { h.neighbour(false); h.squash(o.branch); h.reset(); },
+  };
+  for (const [why, flow] of Object.entries(flows)) inCode((o, h) => { h.lane(); flow(o, h); h.both(why); done(o, why); });
+});
+
+T('RED-PROOF merged: a squashed function main took back is missing after the lane reset or rebased onto main and landed another file', () => {
+  for (const how of ['reset', 'rebase']) inCode((o, h) => {
+    const take = () => { if (how === 'reset') h.reset(); else h.pull('--rebase'); };
+    writeCode(o.tree, { 'app/add.js': code(true, false)['app/add.js'] }, 'the lane');
+    h.edit('app/add.js', code(false, true)['app/add.js']);
+    h.squash(o.branch);
+    take();
+    h.revert('HEAD');
+    take();
+    o.work('app/one.txt', 'one, as the lane left it\n');
+    h.land();
+    const r = o.close();
+    mergedIs(r, 'no', how);
+    assert.match(r.gate('merged').note, /app\/add\.js/);
+    notDone(r, how);
+  });
+});
+
+T('RED-PROOF merged: Windows line endings and no last newline do not change what main has', () => {
+  routed((o) => {
+    const file = (one, two) => `a\r\nb\r\nc\r\n${one}\r\n${two}`;
+    write(o.repo, LIST, file('e', 'f'));
+    commit(o.repo, 'a list');
+    const h = host(o);
+    o.open();
+    o.work(LIST, file('e', 'f, the lane'));
+    h.squash(o.branch);
+    h.edit(LIST, file('e, a neighbour', 'f, the lane'));
+    done(o, 'the line above');
+    h.edit(LIST, `${file('e, a neighbour', 'f, the lane')}\r\ng\r\n`);
+    done(o, 'a line below, and a last newline');
+    h.edit(LIST, file('e, a neighbour', 'f'));
+    missing(o, 'taken back');
+  });
+});
+
+T('RED-PROOF merged: a temp folder that cannot be used does not end the close in a stack trace', () => {
+  withLane((w) => {
+    write(w.repo, 'app/one.txt', list());
+    w.row.base = commit(w.repo, 'a list');
+    g(w.tree, ['merge', '-q', '--ff-only', 'main']);
+    write(w.tree, 'app/one.txt', list({ a: ' lane' }));
+    commit(w.tree, 'the lane');
+    w.land();
+    w.neighbour('app/one.txt', list({ a: ' lane', i: ' neighbour' }));
+    w.report();
+    const gone = path.join(w.ws, 'no-such-folder');
+    const r = w.close([LANE], { TMPDIR: gone, TEMP: gone, TMP: gone });
+    assert.equal(r.gate('merged').value, 'yes', r.gate('merged').note);
+    assert.doesNotMatch(r.stderr, /^\s+at /m, 'a stack trace');
+  });
+});
+
+T('RED-PROOF green: a landed lane whose worktree is gone, in a repo with nothing to build, has no build left unrun', () => {
+  const gone = (pkg, check) => withLane((w) => {
+    if (pkg) write(w.tree, 'package.json', pkg);
+    write(w.tree, 'app/one.txt', 'one, as the lane left it\n');
+    commit(w.tree, 'the lane');
+    w.land();
+    w.report();
+    g(w.repo, ['worktree', 'remove', '--force', w.tree]);
+    check(w.close());
+  });
+  for (const pkg of [null, '{ "scripts": { "test": "node t.js" } }\n']) gone(pkg, (r) => {
+    assert.equal(r.gate('green').value, 'n/a', r.gate('green').note);
+    assert.equal(r.status, 'DONE', r.stdout);
+  });
+  gone('{ "scripts": { "build": "node b.js" } }\n', (r) => { assert.equal(r.gate('green').value, 'skip', r.gate('green').note); notDone(r, 'a declared build was not run'); });
+});
+
 T('RED-PROOF in-scope: a resumed lane\'s newest pass is held to its own declaration, whatever an earlier one declared', () => {
   const stray = (o, first, rel, text, when) => {
     write(o.tree, rel, text);

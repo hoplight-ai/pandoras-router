@@ -67,8 +67,8 @@ name the paths that are global machinery (a migrations directory, a shared types
 `package.json`) so that any lane touching one holds it alone (`applyExclusive` in
 `src/lib/scope.mjs`); if the field's definition lives in a file on that list, the two lanes
 serialize. The `merged` gate classifies a path as `MAIN-MOVED` when somebody else rewrote the same lines
-the branch did, grades the lane `no`, and names that path (`classifyPath` and `gradeMerge` in
-`src/lib/close.mjs`); that catches two lanes in one place, and it does not fire on the example, because the two lanes touched different files. The `green` gate builds the lane's own
+the branch did, grades the lane `no`, and names that path (`laneChanges` in `src/bin/close.mjs` and
+`gradeMerge` in `src/lib/close.mjs`); that catches two lanes in one place, and it does not fire on the example, because the two lanes touched different files. The `green` gate builds the lane's own
 checkout, not main with both lanes merged. It does require that checkout to hold main's head first
 (`freshBaseFromRevList` in `src/lib/close.mjs`, over `freshBaseVerdict`), so if the first lane has
 landed when the second one closes, the second lane's build has to pass with the first lane's work in

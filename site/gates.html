@@ -274,9 +274,9 @@
         <h3>merged</h3>
 
         <p>Refuses a branch whose content isn't on main. For every path the lane's own commits changed, it
-        merges that work into the version on <code>origin/main</code> again: if main would change,
-        something is missing. Somebody else's edit elsewhere in the same file doesn't count against the
-        lane. Not git ancestry, because a squash merge copies a branch's changes onto main and throws the commit
+        finds the commit that brought the work to <code>origin/main</code> and checks that all of it can
+        still be taken out of the version there now. Somebody else's edit elsewhere in the same file, or
+        right beside the lane's, doesn't count against the lane. Not git ancestry, because a squash merge copies a branch's changes onto main and throws the commit
         fingerprints away, so <code>git branch --merged</code> says "not merged" about work that's fully
         shipped. A landing that was reverted since, an edit an integration branch dropped or rewrote on
         the way, or work left uncommitted in the lane's worktree, is not on main either. A path git can't

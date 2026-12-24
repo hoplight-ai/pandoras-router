@@ -1600,6 +1600,30 @@ T('RED-PROOF merged: a squashed function main took back is missing after the lan
   });
 });
 
+T('merged: work that leaves the same lines behind, or none, is still looked for in its own place', () => {
+  const [one, two, three] = [fnOf('load'), fnOf('save'), fnOf('list')];
+  const twins = (n, m) => `${'x\n'.repeat(n)}--\n${'x\n'.repeat(m)}`;
+  /** @type {Record<string, [boolean, string, (o: any, h: any, put: (text: string) => void) => void]>} */
+  const flows = {
+    'a deletion that never landed': [false, one + two + three, (o, h, put) => { put(one + three); h.edit('api/two.txt', 'moved on\n'); }],
+    'a new order that never landed': [false, one + two + three, (o, h, put) => { put(two + one + three); }],
+    'a new order after the landing': [false, one + two + three, (o, h, put) => { put(one + two + three + fnOf('count')); h.land(); put(two + one + three + fnOf('count')); }],
+    'a new order that landed': [true, one + two + three, (o, h, put) => { put(two + one + three); h.squash(o.branch); h.edit(LIST, two + one + fnOf('list', ' // checked')); }],
+    'one of many equal lines, taken back': [false, twins(6, 6), (o, h, put) => { put(twins(8, 6)); h.squash(o.branch); h.revert('HEAD'); }],
+    'one of many equal lines, landed': [true, twins(6, 6), (o, h, put) => { put(twins(8, 6)); h.squash(o.branch); }],
+    'a deletion undone in the lane alone': [false, one + two + three, (o, h, put) => { put(one + three); h.squash(o.branch); put(one + two + three); h.edit(LIST, one + fnOf('count') + three); }],
+    'a deletion beside somebody else\'s new function that ends the same': [true, one + two + three, (o, h, put) => { put(one + three); h.squash(o.branch); h.edit(LIST, one + three + fnOf('count')); }],
+  };
+  for (const [why, [landed, base, flow]] of Object.entries(flows)) routed((o) => {
+    write(o.repo, LIST, base);
+    commit(o.repo, 'some code');
+    const h = host(o);
+    o.open();
+    flow(o, { ...h, land() { o.must('land', 'docs2'); g(o.repo, ['push', '-q', 'origin', 'main']); } }, (text) => { write(o.tree, LIST, text); commit(o.tree, 'the lane'); });
+    if (landed) done(o, why); else missing(o, why);
+  });
+});
+
 T('RED-PROOF merged: Windows line endings and no last newline do not change what main has', () => {
   routed((o) => {
     const file = (one, two) => `a\r\nb\r\nc\r\n${one}\r\n${two}`;

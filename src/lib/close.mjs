@@ -20,6 +20,9 @@
 //                                   answer is to say so rather than to pick a verdict.
 //   otherwise                       NOT MERGED
 //
+// That is the answer for three versions alone. The driver has the lane's history as well, so a file with a
+// neighbour's edit beside the lane's reads MERGED there (the rule above laneChanges in src/bin/close.mjs).
+//
 // A missing blob is a real state, not an error: it means the path does not exist in that tree, which
 // is how deletions and additions read.
 

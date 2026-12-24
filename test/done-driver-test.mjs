@@ -1563,8 +1563,8 @@ const inCode = (fn) => routed((o) => {
     lane() { writeCode(o.tree, code(true, false), 'the lane'); },
     neighbour(landed) { g(clone, ['pull', '-q', '--ff-only']); writeCode(clone, code(landed, true), 'a neighbour'); g(clone, ['push', '-q', 'origin', 'main']); },
     land() { g(o.repo, ['pull', '-q', '--ff-only']); o.must('land', 'docs2'); g(o.repo, ['push', '-q', 'origin', 'main']); },
-    /** Main holds the lane's work and the neighbour's, byte for byte. */
-    both(why) { g(clone, ['pull', '-q', '--ff-only']); for (const [rel, text] of Object.entries(code(true, true))) assert.equal(fs.readFileSync(path.join(clone, ...rel.split('/')), 'utf8'), text, `premise: ${why}: ${rel}`); },
+    /** Main holds the lane's work and the neighbour's, byte for byte: asked of git, since a checkout may turn line endings on Windows. */
+    both(why) { g(clone, ['pull', '-q', '--ff-only']); for (const [rel, text] of Object.entries(code(true, true))) assert.equal(execFileSync('git', ['-C', clone, 'show', `HEAD:${rel}`], { encoding: 'utf8' }), text, `premise: ${why}: ${rel}`); },
   });
 });
 

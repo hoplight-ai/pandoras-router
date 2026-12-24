@@ -1282,7 +1282,7 @@ T('RED-PROOF merged: a branch cut again after its first landing was taken back s
   });
 });
 
-T('RED-PROOF merged: main putting a file back after a squash it had edited is named as unmeasured, never passed', () => {
+T('RED-PROOF merged: main putting a file back after a squash it had edited is named, never passed', () => {
   // The same file, with more of the lane's work in it when the revert came in: the merge kept only the later half.
   routed((o) => {
     write(o.repo, 'app/list.txt', 'a\nb\nc\nd\ne\nf\ng\n');
@@ -1298,7 +1298,7 @@ T('RED-PROOF merged: main putting a file back after a squash it had edited is na
     o.must('land', 'docs2');
     assert.equal(g(o.repo, ['show', 'main:app/list.txt']), 'a\nb\nc\nd\ne\nf\ng, the lane', 'premise: half of it is on main');
     const r = o.close();
-    mergedIs(r, 'skip', 'half the file was taken back');
+    mergedIs(r, 'no', 'half the file was taken back');
     assert.match(r.gate('merged').note, /app\/list\.txt/);
     notDone(r, 'half the lane\'s edit is not on main');
   });
@@ -1484,9 +1484,39 @@ T('RED-PROOF merged: a neighbour\'s edit to another line of the file does not ta
     h.edit(LIST, list({ a: ' lane', [line]: ' neighbour' }));
     h.pull('--no-rebase', ...how);
     done(o, `a neighbour on line ${line}, pulled with ${how[0]}`);
+    assert.match(o.close().gate('merged').note, /somebody else's edit beside the lane's: app\/list\.txt/);
     h.edit(LIST, list({ a: ' neighbour', [line]: ' neighbour' }));
     missing(o, 'the neighbour rewrote the lane\'s own line');
   });
+});
+
+T('RED-PROOF merged: work the lane rebased, or a new file it added, counts once, and an undo it has not landed is not done', () => {
+  const NEW = 'app/new.txt';
+  const undo = (o) => g(o.tree, ['revert', '--no-edit', 'HEAD']);
+  /** @type {Record<string, [string, (o: any, h: any) => void]>} */
+  const flows = {
+    'a new file written twice, rebased and merged': ['yes', (o, h) => { o.work(NEW, 'a\nb\n'); o.work(NEW, 'a\nb, again\n'); h.edit('api/two.txt', 'a neighbour\n'); h.pull('--rebase'); h.pr(o.branch); }],
+    'a neighbour added a line to the lane\'s new file': ['yes', (o, h) => { o.work(NEW, 'a\nb\n'); h.squash(o.branch); h.edit(NEW, 'a\na neighbour\nb\n'); }],
+    'a neighbour rewrote a line of the lane\'s new file': ['no', (o, h) => { o.work(NEW, 'a\nb\n'); h.squash(o.branch); h.edit(NEW, 'a\na neighbour\n'); }],
+    'rebased, landed, undone and landed again, beside other work': ['yes', (o, h) => { o.work('app/one.txt', 'one, changed\n'); o.work(LIST, list({ a: ' lane' })); h.edit('api/two.txt', 'a neighbour\n'); h.pull('--rebase'); h.pr(o.branch); undo(o); h.pr(o.branch); }],
+    'rebased, squashed, and undone in the lane alone': ['no', (o, h) => { o.work(LIST, list({ a: ' lane' })); h.edit(LIST, list({ i: ' neighbour' })); h.pull('--rebase'); h.squash(o.branch); undo(o); }],
+    'squashed over a neighbour\'s edit, then reset onto main': ['yes', (o, h) => { o.work(LIST, list({ a: ' lane' })); h.edit(LIST, list({ i: ' neighbour' })); h.squash(o.branch); g(o.tree, ['fetch', '-q', 'origin']); g(o.tree, ['reset', '-q', '--hard', 'origin/main']); }],
+    'a draft reset away, then other work landed': ['yes', (o, h) => { o.work(LIST, list({ a: ' draft' })); g(o.tree, ['reset', '-q', '--hard', 'HEAD~1']); o.work('app/one.txt', 'one, changed\n'); h.pr(o.branch); }],
+    'squashed, then amended in the lane alone to do less': ['no', (o, h) => { o.work(LIST, list({ a: ' lane', i: ' lane' })); h.squash(o.branch); write(o.tree, LIST, list({ a: ' lane' })); g(o.tree, ['commit', '-q', '-a', '--amend', '--no-edit']); }],
+    'merged, amended, and the amended one landed over it': ['yes', (o, h) => { h.first(); write(o.tree, LIST, list({ a: ' lane, better' })); g(o.tree, ['commit', '-q', '-a', '--amend', '--no-edit']); g(o.tree, ['fetch', '-q', 'origin']); g(o.tree, ['merge', '-q', '--no-edit', '-X', 'ours', 'origin/main']); h.pr(o.branch); }],
+    'taken back by main, pulled, and the next line changed and landed': ['no', (o, h) => { o.work(LIST, list({ a: ' lane' })); h.squash(o.branch); h.pull(); h.revert('HEAD'); h.pull(); o.work(LIST, list({ b: ' lane' })); h.pr(o.branch); }],
+    'a file the lane dropped again, under a name a neighbour then used': ['yes', (o, h) => { o.work('app/one.txt', 'one, changed\n'); o.work(NEW, 'a\nb\n'); undo(o); h.pr(o.branch); h.edit(NEW, 'a neighbour\n'); }],
+    'a line of a neighbour\'s, pulled in and then changed': ['yes', (o, h) => { o.work(LIST, list({ a: ' lane' })); h.edit(LIST, list({ c: ' neighbour' })); h.pull(); o.work(LIST, list({ a: ' lane', c: ' lane' })); h.pr(o.branch); }],
+    'a new file landed, edited by a neighbour, and deleted in the lane alone': ['no', (o, h) => { o.work(NEW, 'a\nb\n'); h.pr(o.branch); h.edit(NEW, 'a\na neighbour\nb\n'); undo(o); }],
+  };
+  // Main holding the lane's own older version is not somebody else's edit.
+  onHost((o, h) => {
+    o.work(LIST, list({ a: ' lane' }));
+    h.squash(o.branch);
+    o.work(LIST, list({ a: ' lane, again' }));
+    assert.match(o.close().gate('merged').note, /are NOT on origin\/main: app\/list\.txt/);
+  });
+  for (const [why, [verdict, flow]] of Object.entries(flows)) onHost((o, h) => { flow(o, h); mergedIs(o.close(), verdict, why); });
 });
 
 T('RED-PROOF in-scope: a resumed lane\'s newest pass is held to its own declaration, whatever an earlier one declared', () => {

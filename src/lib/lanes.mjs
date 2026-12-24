@@ -258,8 +258,9 @@ export function parseLanes(text) {
       if (rec && before && p[2].startsWith('RESUME:') && before.repo === rec.repo && before.branch === rec.branch) {
         const { base, land, landCount, landed, revert, scope, declaredNone } = before;
         // What each earlier pass declared is kept beside the newest scope, never added to it: the allocator
-        // reads `scope`, and a pass that is over holds nothing.
-        Object.assign(rec, { base, land, landCount, landed, revert, earlier: [...(before.earlier ?? []), { scope, declaredNone }] });
+        // reads `scope`, and a pass that is over holds nothing. `landed` is how many LAND rows there were by
+        // then, which tells the close what the passes before this one put on main.
+        Object.assign(rec, { base, land, landCount, landed, revert, earlier: [...(before.earlier ?? []), { scope, declaredNone, landed: landed?.length ?? 0 }] });
         earlier.delete(p[1]);
       }
     } else if (p[0] === 'KIND' && p.length >= 3) {

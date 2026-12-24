@@ -1519,6 +1519,22 @@ T('RED-PROOF merged: work the lane rebased, or a new file it added, counts once,
   for (const [why, [verdict, flow]] of Object.entries(flows)) onHost((o, h) => { flow(o, h); mergedIs(o.close(), verdict, why); });
 });
 
+T('RED-PROOF merged: a ruler as long as a conflict marker, or a last line with no newline, does not change what main has', () => {
+  for (const [why, head, tail] of [['a ruler', `title\n${'='.repeat(200)}\n`, '\n'], ['no last newline', '', '']]) routed((o) => {
+    const file = (one, two) => `${head}a\nb\nc\nd\n${one}\n${two}${tail}`;
+    write(o.repo, LIST, file('e', 'f'));
+    commit(o.repo, 'a list');
+    const h = host(o);
+    o.open();
+    o.work(LIST, file('e', 'f, the lane'));
+    h.edit(LIST, file('e, a neighbour', 'f'));
+    h.edit(LIST, file('e, a neighbour', 'f, the lane'));
+    done(o, why);
+    h.edit(LIST, file('e, a neighbour', 'f'));
+    missing(o, why);
+  });
+});
+
 T('RED-PROOF in-scope: a resumed lane\'s newest pass is held to its own declaration, whatever an earlier one declared', () => {
   const stray = (o, first, rel, text, when) => {
     write(o.tree, rel, text);

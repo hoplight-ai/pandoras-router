@@ -1753,6 +1753,7 @@ T('RED-PROOF merged: a squash that carries somebody else\'s edit of the file too
     ['one of two equal lines left out', 'abcdefch', 'abdefch', 'abcdeSch', false],
     ['one of two equal lines, and somebody writes there', 'abcdefch', 'abdefch', 'abcSTdefch', false],
     ['a deletion, and the line written elsewhere', 'abcdefgh', 'abdefgh', 'abdefghc', false],
+    ['a brace, and somebody\'s block that ends in one', 'abcdefgh', 'ab}cdefgh', 'abS}cdefgh', false],
     ['the same line in another place', 'faafbaaf', 'fXaafbaaf', 'faafbaafSX', false],
   ];
   for (const [why, base, lane, main, landed] of flows) inFiles(word(base), (o, w) => {

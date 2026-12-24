@@ -1624,6 +1624,84 @@ T('merged: work that leaves the same lines behind, or none, is still looked for 
   });
 });
 
+/**
+ * Lane docs1 in a repo that holds these files. No router and no host: git alone lands the work, so one history is quick.
+ * @param {Record<string, string>} files
+ */
+const inFiles = (files, fn) => withLane((w) => {
+  for (const [k, v] of [['user.name', 'Test'], ['user.email', 'test@example.test'], ['commit.gpgsign', 'false']]) g(w.repo, ['config', k, v]);
+  w.row.base = writeCode(w.repo, files, 'some files');
+  g(w.tree, ['merge', '-q', '--ff-only', 'main']);
+  w.report();
+  let n = 0;
+  const step = {
+    lane: (changed) => writeCode(w.tree, changed, `the lane, ${++n}`),
+    main: (changed) => writeCode(w.repo, changed, `a neighbour, ${++n}`),
+    merge: (from = BRANCH) => g(w.repo, ['merge', '-q', '--no-ff', '--no-edit', from]),
+    squash: () => { g(w.repo, ['merge', '-q', '--squash', BRANCH]); return commit(w.repo, `squashed, ${++n}`); },
+    pull: (...how) => g(w.tree, [...(how.length ? how : ['merge', '-q', '--no-edit']), 'main']),
+    revert: (dir, ...rev) => g(dir, ['revert', '--no-edit', ...(rev.length ? rev : ['HEAD'])]),
+    /** What the merged gate says: '' for yes, otherwise the files it names. */
+    asks(want, why) {
+      const r = w.close();
+      const { value, note } = r.gate('merged');
+      assert.equal(value, want.length ? 'no' : 'yes', `${why}: ${note}`);
+      for (const rel of want) assert.ok(note.includes(rel), `${why}: ${rel} is not named: ${note}`);
+      if (want.length) notDone(r, why); else assert.equal(r.status, 'DONE', `${why}: ${r.stdout}`);
+    },
+  };
+  fn(step, w);
+});
+
+// Lines that stand in a file more than once: what one block loses, another keeps, or has just been given.
+const blocks = (each) => ['load', 'save', 'drop', 'list'].map(each).join('\n');
+const jobs = (...soft) => `jobs:\n${blocks((n, i) => `  ${n}:\n    runs-on: ubuntu\n${soft[i] ? '    continue-on-error: true\n' : ''}    steps:\n      - run: npm test\n`)}`;
+const logs = (...on) => blocks((n, i) => `function ${n}(user) {\n${on[i] ? '  console.log(user);\n' : ''}  const r = db.${n}(user.id);\n  return r;\n}\n`);
+const flags = (...on) => `{\n${['a', 'b', 'c', 'd'].map((k, i) => ` "${k}": {\n  "enabled": ${on[i]}\n }`).join(',\n')}\n}\n`;
+
+T('RED-PROOF merged: a line the lane took out is not gone from main because a neighbour took out its twin', () => {
+  const twice = (save) => [fnOf('load'), fnOf('save', save), fnOf('drop')].join('\n');
+  const files = { 'app/api.js': `${twice('')}\n${fnOf('save')}`, 'app/ci.yml': jobs(1, 0, 1, 0), 'app/log.js': logs(1, 1, 1, 1) };
+  const lane = { 'app/api.js': twice(''), 'app/ci.yml': jobs(1, 0, 0, 0), 'app/log.js': logs(1, 0, 1, 1) };
+  const neighbour = { 'app/api.js': `${twice(' // checked')}\n${fnOf('save')}`, 'app/ci.yml': jobs(0, 0, 1, 0), 'app/log.js': logs(1, 1, 1, 0) };
+  inFiles(files, (o, w) => {
+    o.lane(lane);
+    o.main(neighbour);
+    o.asks(Object.keys(files), 'never landed');
+    o.merge();
+    o.asks([], 'landed');
+    o.revert(w.repo, '-m', '1', 'HEAD');
+    o.asks(Object.keys(files), 'landed and reverted');
+  });
+});
+
+T('RED-PROOF merged: a landed line is still there when a neighbour writes the line it replaced somewhere else', () => {
+  const files = { 'app/flags.json': flags(false, true, true, true), 'app/log.js': logs(1, 0, 0, 0) };
+  const lane = { 'app/flags.json': flags(true, true, true, true), 'app/log.js': logs(0, 0, 0, 0) };
+  for (const how of ['merge', 'squash']) inFiles(files, (o) => {
+    o.lane(lane);
+    o[how]();
+    o.main({ 'app/flags.json': flags(true, true, false, true), 'app/log.js': logs(0, 0, 1, 0) });
+    o.asks([], how);
+    o.main({ 'app/flags.json': flags(false, true, false, true), 'app/log.js': logs(1, 0, 1, 0) });
+    o.asks(Object.keys(files), `${how}, and then the old lines came back where they stood`);
+  });
+});
+
+T('RED-PROOF merged: a merge that put the lane\'s line into a neighbour\'s block that looks the same did not land it', () => {
+  const block = (name, more = '') => `  "${name}": {\n    "url": "/x",\n${more}    "on": true\n  },\n`;
+  const file = (...all) => `{\n${all.join('')}  "last": 1\n}\n`;
+  const [retry, rest] = ['    "retry": 3,\n', ['c', 'd', 'e'].map((n) => block(n))];
+  inFiles({ 'app/config.json': file(block('a'), block('b'), ...rest) }, (o, w) => {
+    o.lane({ 'app/config.json': file(block('a'), block('b', retry), ...rest) });
+    o.main({ 'app/config.json': file(block('b'), ...rest) });
+    o.main({ 'app/config.json': file(block('b'), block('new'), ...rest) });
+    o.merge();
+    assert.equal(g(w.repo, ['show', 'main:app/config.json']), file(block('b'), block('new', retry), ...rest).trim(), 'premise: git put it into the new block');
+    o.asks(['app/config.json'], 'it stands in another block');
+  });
+});
+
 T('RED-PROOF merged: Windows line endings and no last newline do not change what main has', () => {
   routed((o) => {
     const file = (one, two) => `a\r\nb\r\nc\r\n${one}\r\n${two}`;
@@ -1660,8 +1738,12 @@ T('RED-PROOF merged: a temp folder that cannot be used does not end the close in
 });
 
 T('RED-PROOF green: a landed lane whose worktree is gone, in a repo with nothing to build, has no build left unrun', () => {
-  const gone = (pkg, check) => withLane((w) => {
+  const gone = (pkg, check, declared) => withLane((w) => {
     if (pkg) write(w.tree, 'package.json', pkg);
+    if (declared) {
+      const policy = path.join(path.dirname(w.ledger), 'POLICY.md');
+      fs.writeFileSync(policy, fs.readFileSync(policy, 'utf8').replace(/^(\| `docs` \|.*)\| - \|$/m, `$1| \`${declared}\` |`));
+    }
     write(w.tree, 'app/one.txt', 'one, as the lane left it\n');
     commit(w.tree, 'the lane');
     w.land();
@@ -1674,6 +1756,8 @@ T('RED-PROOF green: a landed lane whose worktree is gone, in a repo with nothing
     assert.equal(r.status, 'DONE', r.stdout);
   });
   gone('{ "scripts": { "build": "node b.js" } }\n', (r) => { assert.equal(r.gate('green').value, 'skip', r.gate('green').note); notDone(r, 'a declared build was not run'); });
+  // The policy can name a build that no package.json knows of.
+  gone(null, (r) => { assert.equal(r.gate('green').value, 'skip', r.gate('green').note); notDone(r, 'the build the policy names was not run'); }, 'make all');
 });
 
 T('RED-PROOF in-scope: a resumed lane\'s newest pass is held to its own declaration, whatever an earlier one declared', () => {

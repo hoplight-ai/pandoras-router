@@ -177,11 +177,13 @@ function mergerFor(repoDir) {
     const mode = om === tm || tm === bm ? om : tm;
     const sides = [oi, bi, ti].map(text);
     if (sides.includes(null)) return null;
+    let size = 32; // of a conflict marker, longer than any ruler in the file itself
+    while (sides.some((t) => ['<', '|', '=', '>'].some((c) => t?.includes(c.repeat(size))))) size *= 2;
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pandoras-close-'));
     let r;
     try {
       const files = sides.map((t, i) => { const f = path.join(dir, String(i)); fs.writeFileSync(f, t, 'latin1'); return f; });
-      r = spawnSync('git', ['merge-file', '-p', '--diff3', '--marker-size=60', ...files], { encoding: 'latin1', maxBuffer: 96 * 1024 * 1024 });
+      r = spawnSync('git', ['merge-file', '-p', '--diff3', `--marker-size=${size}`, ...files], { encoding: 'latin1', maxBuffer: 96 * 1024 * 1024 });
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
@@ -189,7 +191,7 @@ function mergerFor(repoDir) {
     const [out, held] = [[], [[], [], []]];
     let at = -1; // which side of a conflict this line is on
     for (const line of r.stdout.split('\n')) {
-      const mark = ['<', '|', '=', '>'].findIndex((c) => line.startsWith(c.repeat(60)));
+      const mark = ['<', '|', '=', '>'].findIndex((c) => line.startsWith(c.repeat(size)));
       if (mark === 3) {
         const [o, b, t] = held;
         if (did(b, o, t)) out.push(...o);
@@ -200,7 +202,8 @@ function mergerFor(repoDir) {
       else (at < 0 ? out : held[at]).push(line);
     }
     const merged = out.join('\n');
-    const same = [oi, ti, bi].find((id) => texts.get(id) === merged) ?? `merged${texts.size}`;
+    // git ends every line in a conflict, the last one of a file that has none too.
+    const same = [oi, ti, bi].find((id) => texts.get(id) === merged || (r.status && !texts.get(id)?.endsWith('\n') && `${texts.get(id)}\n` === merged)) ?? `merged${texts.size}`;
     texts.set(same, merged);
     return `${mode} ${same}`;
   };

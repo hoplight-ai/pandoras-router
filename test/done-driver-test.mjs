@@ -1743,7 +1743,8 @@ T('RED-PROOF merged: a squash that carries somebody else\'s edit of the file too
   /** What the file is at OPEN, what the lane makes of it, what one commit on main then leaves, and whether that landed it. */
   const flows = [
     ['a suggestion on another line', 'abcdefgh', 'abXdefgh', 'abXdefSh', true],
-    ['a line beside the lane\'s', 'abcdefgh', 'abXdefgh', 'abXSdefgh', true],
+    ['a line right beside the lane\'s, which could be a block of somebody\'s that has one like it', 'abcdefgh', 'abXdefgh', 'abXSdefgh', false],
+    ['another block in place of the one the lane wrote in, with a line like the lane\'s', 'abcdefgh', 'abcXdefgh', 'abSXTefgh', false],
     ['the lane\'s own line written over', 'abcdefgh', 'abXdefgh', 'abSdefgh', false],
     ['a neighbour\'s edit alone', 'abcdefgh', 'abXdefgh', 'abcdefSh', false],
     ['one of two changes left out', 'abcdefgh', 'aXcdefYh', 'aXcdefgS', false],
@@ -1793,6 +1794,39 @@ T('RED-PROOF merged: a squash that carries somebody else\'s edit of the file too
     o.asks(['app/two.txt'], 'the next work');
     o.squash();
     o.asks([], 'landed too');
+  });
+});
+
+T('RED-PROOF merged: work that never left the lane is not landed by a neighbour who writes another block over the same place', () => {
+  const css = (name, ...body) => `.a {\n  color: red;\n}\n\n.${name} {\n${body.map((l) => `  ${l};\n`).join('')}}\n\n.c {\n  color: green;\n}\n`;
+  const user = (name, table, ...first) => `export function ${name}(id) {\n${first.map((l) => `  ${l}\n`).join('')}  return db.${table}.get(id);\n}\n\nexport const all = 1;\n`;
+  const base = { 'app/s.css': css('card', 'color: blue'), 'app/u.js': user('getUser', 'users') };
+  inFiles(base, (o) => {
+    o.lane({ 'app/s.css': css('card', 'display: flex', 'color: blue'), 'app/u.js': user('getUser', 'users', 'if (!id) return null;') });
+    o.main({ 'app/s.css': css('tile', 'display: flex', 'gap: 4px'), 'app/u.js': user('getOrg', 'orgs', 'if (!id) return null;') });
+    assert.match(o.asks(Object.keys(base), 'the block the lane changed is gone'), /NOT on main/);
+  });
+});
+
+T('RED-PROOF merged: a list entry the lane took out is back at the end of the list too, where it has no comma, and with other spaces', () => {
+  const list = (...names) => ({ 'app/allow.json': `[\n${names.map((n) => `  "${n}"`).join(',\n')}\n]\n` });
+  for (const [why, base, less, back] of /** @type {Array<[string, string[], string[], string[]]>} */ ([
+    ['from the middle to the end', ['ls', 'rm -rf', 'cat', 'node'], ['ls', 'cat', 'node'], ['ls', 'cat', 'node', 'rm -rf']],
+    ['from the end to the top', ['ls', 'cat', 'node', 'rm -rf'], ['ls', 'cat', 'node'], ['rm -rf', 'ls', 'cat', 'node']],
+  ])) for (const how of ['squash', 'merge']) inFiles(list(...base), (o) => {
+    o.lane(list(...less));
+    o[how]();
+    o.asks([], `${why}, ${how}: landed`);
+    o.main(list(...back));
+    assert.match(o.asks(['app/allow.json'], `${why}, ${how}`), /1 path\(s\) on main have a line in them again that the lane removed/);
+    o.main(list(...less));
+    o.asks([], `${why}, ${how}: and out again`);
+  });
+  inFiles(list('ls', 'rm -rf', 'cat', 'node'), (o) => {
+    o.lane(list('ls', 'cat', 'node'));
+    o.squash();
+    o.main({ 'app/allow.json': '[\n  "ls",\n  "cat",\n  "node",\n    "rm -rf"\n]\n' });
+    o.asks(['app/allow.json'], 'with other spaces');
   });
 });
 

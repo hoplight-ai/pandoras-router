@@ -104,7 +104,7 @@ T('RED-PROOF a deletion that can be read in more than one way is read where it l
   const two = [[...a, ...b, ...n, ...c], [...a, ...c]];
   assert.ok(run(...two, [...FN('x'), ...b, ...c]).some(isCut), 'one of the two the lane took out is back');
   assert.ok(!run(...two, [...a, 'function x() {', '  go();', '  return r;', '}', '', ...c]).some(isCut), 'another one, that ends like them');
-  assert.ok(!run(['x(', '}', 'b', 'c'], ['x(', '}', 'c'], ['x(', '  b', '}', 'c']).some(isCut), 'not the same line');
+  assert.ok(!run(['x(', '}', 'b', 'c'], ['x(', '}', 'c'], ['x(', '  bb', '}', 'c']).some(isCut), 'not the same line');
   assert.ok(!run(['a', 'b(', '}', 'c'], ['a', 'c'], ['a', 'n(', '}', 'c']).some(isCut), 'a brace is anybody\'s');
   assert.ok(!run(['a', 'b', 'c', 'd'], ['a', 'x', 'c', 'd'], ['a', 'x', 'c', 'b', 'd']).some(isCut), 'the lane changed it, and somebody wrote the old one elsewhere');
   assert.ok(!run(['a', 'b', 'e', 'c', 'd'], ['a', 'x', 'c', 'd'], ['a', 'x', 'c', 'b', 'd']).some(isCut), 'and one of two');
@@ -125,6 +125,9 @@ T('RED-PROOF what the lane took out is back when half of it is in the file again
   assert.ok(back(all, less, [...less, '  one'], ['  two', ...less, '  one']), 'half of it by now');
   assert.ok(!back(all, less, [...less, 'b(', '  one'], less), 'and gone again');
   assert.ok(!back(all, less, [...top, 'n(', '  try {', '  three', '}', ...end]), 'another one in its place');
+  assert.ok(back(['a', '  "b",', '  "c"'], ['a', '  "c"'], ['a', '  "c",', '    "b"']), 'a comma or an indent more or less');
+  assert.ok(back(['a', '  "c",', '  "b"'], ['a', '  "c"'], ['a', '  "b",', '  "c"']), 'the last of a list, whose neighbour lost its comma');
+  assert.ok(!back(['a', 'x', 'c'], ['a', 'y', 'c'], ['a', 'y', 'c', 'x']), 'a line that was changed has the new one in its place');
   assert.ok(back(['a', '\xd0\xb8', 'c', 'd'], ['a', 'c', 'd'], ['a', 'c', 'd', '\xd0\xb8']), 'letters that are not ASCII');
   assert.ok(!back(['a', '}', 'c', 'd'], ['a', 'c', 'd'], ['a', 'c', 'd', '}']), 'a brace is anybody\'s');
   assert.ok(!back(['a', 'x', 'c', 'x'], ['a', 'c', 'x'], ['a', 'c', 'x', 'x']), 'it was in the file all along');
@@ -171,13 +174,15 @@ T('RED-PROOF two blocks that changed places are both the lane\'s work, whichever
   }
 });
 
-T('RED-PROOF a commit did what a merge would have, and more, only when each change of it is there in its place', () => {
-  const did = (before, merge, after) => does(hunks(file(before), file(merge)), hunks(file(merge), file(after)), hunks(file(before), file(after)));
+T('RED-PROOF a commit did what a merge would have, and more, only when each change of it is there, exactly, in its place', () => {
+  const did = (before, merge, after) => does(hunks(file(before), file(merge)), file(merge), hunks(file(before), file(after)), file(after));
   assert.ok(did('abcdef', 'aXcdef', 'aXcdeF'));
-  assert.ok(did('abcdef', 'aXcdef', 'aXYcdef'), 'right beside it');
   assert.ok(did('abcdef', 'acdef', 'acdeF'));
+  assert.ok(did('abcdef', 'aXcdef', 'aXcdef'), 'the merge and nothing else');
   assert.ok(!did('abcdef', 'abcdef', 'abcdeF'), 'there was nothing to do');
   assert.ok(!did('abcdef', 'aXcdef', 'abcdeF'));
+  assert.ok(!did('abcdef', 'aXcdef', 'aXYcdef'), 'more in the same place');
+  assert.ok(!did('abcdef', 'abXcdef', 'aYXZdef'), 'another block over it, with a line like it');
   assert.ok(!did('abcdef', 'acdef', 'aYcdef'), 'something else is there');
   assert.ok(!did('abcdef', 'aXcdEf', 'aXcdef'), 'half of it');
   assert.ok(!did('abcbd', 'abcd', 'abXcbd'), 'the twin of what should have gone is not it');
